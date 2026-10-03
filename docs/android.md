@@ -17,7 +17,8 @@ microphone-only permission list and 16 KiB native-library load alignment were
 verified. The development APK is about 61 MiB after stripping packaged debug
 symbols; it is not a measurement of an optimized release package. On 2026-10-04,
 an updated APK was installed over USB and opened successfully on an iQOO Z10R 5G
-(I2505) running Android 16. Live microphone and physical lifecycle, latency,
+(I2505) running Android 16. Microphone permission and capture startup were also
+verified on that phone. Real-instrument accuracy and physical lifecycle, latency,
 and battery testing have not been completed.
 
 ## Tes langsung di HP
@@ -26,7 +27,8 @@ APK siap tes tersedia di `artifacts/noctave-tuner-0.1.0-arm64-debug.apk`
 (sekitar 61 MiB). File ini hasil build lokal dan tidak disimpan di Git.
 HP harus menjalankan **Android 8.0 atau lebih baru**, mendukung aplikasi
 **ARM64**, dan memiliki mikrofon. Build ini memakai sertifikat debug untuk
-pengujian; pengujian mikrofon pada HP fisik belum dilakukan.
+pengujian; izin dan mulai capture mikrofon sudah diperiksa pada iQOO Z10R 5G,
+tetapi akurasi nada instrumen nyata belum divalidasi.
 
 1. Salin APK ke HP melalui USB atau sarana transfer file pilihanmu.
 2. Buka APK lewat pengelola file. Jika Android memintanya, izinkan aplikasi
