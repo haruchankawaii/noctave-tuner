@@ -1,0 +1,13 @@
+[package]
+name = "noctave-storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Versioned local persistence for Noctave Tuner"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+noctave-tuner-core = { path = "../noctave-tuner-core" }
+noctave-pro = { path = "../noctave-pro" }

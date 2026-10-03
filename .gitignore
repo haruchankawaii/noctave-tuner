@@ -1,0 +1,12 @@
+/target/
+/.tools/
+/.local/
+/artifacts/
+*.apk
+*.aab
+*.keystore
+*.jks
+*.log
+*.tmp
+local.properties
+.DS_Store

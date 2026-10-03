@@ -1,0 +1,9 @@
+[package]
+name = "noctave-instruments"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+noctave-tuner-core = { path = "../noctave-tuner-core" }
+serde = { workspace = true }

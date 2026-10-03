@@ -1,0 +1,10 @@
+[package]
+name = "noctave-audio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+cpal = "0.18.2"
+rtrb = "0.3"
+thiserror.workspace = true

@@ -1,0 +1,10 @@
+[package]
+name = "noctave-pro"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Validated, offline instrument setup calculations for Noctave Tuner"
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true

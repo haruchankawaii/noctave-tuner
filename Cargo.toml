@@ -1,0 +1,50 @@
+[workspace]
+resolver = "2"
+members = [
+    "apps/noctave-app",
+    "apps/noctave-cli",
+    "crates/noctave-audio",
+    "crates/noctave-dsp",
+    "crates/noctave-pitch",
+    "crates/noctave-tuner-core",
+    "crates/noctave-instruments",
+    "crates/noctave-presets",
+    "crates/noctave-storage",
+    "crates/noctave-pro",
+    "crates/noctave-platform",
+]
+default-members = ["apps/noctave-app", "apps/noctave-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+authors = ["haruchankawaii"]
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+noctave-audio = { path = "crates/noctave-audio" }
+noctave-dsp = { path = "crates/noctave-dsp" }
+noctave-pitch = { path = "crates/noctave-pitch" }
+noctave-tuner-core = { path = "crates/noctave-tuner-core" }
+noctave-instruments = { path = "crates/noctave-instruments" }
+noctave-presets = { path = "crates/noctave-presets" }
+noctave-storage = { path = "crates/noctave-storage" }
+noctave-pro = { path = "crates/noctave-pro" }
+noctave-platform = { path = "crates/noctave-platform" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[profile.dev.package.noctave-pitch]
+opt-level = 3
+
+[profile.dev.package.noctave-dsp]
+opt-level = 3

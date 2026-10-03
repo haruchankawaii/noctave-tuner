@@ -1,0 +1,13 @@
+[package]
+name = "noctave-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+noctave-pitch.workspace = true
+noctave-dsp.workspace = true
+noctave-tuner-core.workspace = true
+noctave-presets.workspace = true
+hound = "3.5"
+anyhow.workspace = true

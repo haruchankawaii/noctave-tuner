@@ -1,0 +1,9 @@
+[package]
+name = "noctave-pitch"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Offline, reusable-buffer YIN pitch detection for Noctave Tuner"
+
+[dependencies]
+noctave-dsp.workspace = true

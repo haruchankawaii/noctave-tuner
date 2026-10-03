@@ -1,0 +1,13 @@
+[package]
+name = "noctave-presets"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+noctave-tuner-core = { path = "../noctave-tuner-core" }
+noctave-instruments = { path = "../noctave-instruments" }
+serde = { workspace = true }
+
+[dev-dependencies]
+serde_json = "1"

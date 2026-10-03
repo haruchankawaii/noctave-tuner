@@ -1,0 +1,268 @@
+import { ComboBox, LineEdit, CheckBox, ScrollView, Palette } from "std-widgets.slint";
+
+export struct TargetRow { label: string, frequency: string, state: string, active: bool, tuned: bool }
+export struct PresetRow { title: string, subtitle: string, index: int }
+export struct ProfileRow { title: string, details: string, index: int }
+
+component Label inherits Text { color: #8c9c94; font-size: 12px; }
+component Heading inherits Text { color: #f0f5ef; font-size: 24px; font-weight: 700; }
+component Action inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary: false;
+    in property <bool> enabled: true;
+    callback clicked;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    min-height: 46px;
+    border-radius: 12px;
+    background: !enabled ? #1a2420 : primary ? #b1f77a : touch.has-hover ? #283a30 : #1c2a23;
+    Text { text: root.text; color: !root.enabled ? #627269 : root.primary ? #14220e : #e4eee6; font-size: 14px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+    touch := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
+}
+
+export component MainWindow inherits Window {
+    init => { Palette.color-scheme = dark; }
+    title: "Noctave Tuner";
+    preferred-width: 440px;
+    preferred-height: 860px;
+    min-width: 340px;
+    min-height: 620px;
+    background: #0c1110;
+    default-font-family: "Segoe UI";
+    default-font-size: 14px;
+
+    in-out property <int> page: 0;
+    in-out property <bool> listening: false;
+    in-out property <bool> prefer-flats: false;
+    in-out property <bool> auto-advance: false;
+    in-out property <bool> strobe: false;
+    in-out property <[string]> preset-names;
+    in-out property <int> selected-preset: 1;
+    in property <[TargetRow]> targets;
+    in property <[PresetRow]> library;
+    in property <string> note: "—";
+    in property <string> cents-text: "READY TO TUNE";
+    in property <float> cents: 0;
+    in property <bool> in-tune: false;
+    in property <bool> has-pitch: false;
+    in property <string> frequency: "— Hz";
+    in property <string> status: "Play one string and let it ring";
+    in property <string> source: "Microphone off";
+    in property <string> message;
+    in property <string> session-summary;
+    in property <bool> paired-strings: false;
+    in property <string> reference-label: "A4 · 440 Hz";
+    in-out property <string> reference-input: "440";
+    in-out property <string> tolerance-input: "3";
+    in-out property <string> custom-name;
+    in-out property <string> custom-notes;
+    in-out property <bool> custom-editor-open: false;
+    in-out property <string> search;
+    in property <string> intonation-result: "Capture an open string, then the same string at the 12th fret.";
+    in property <string> stability-result: "Save a baseline, play your instrument, then compare a rescan.";
+    in property <string> capture-summary: "No setup measurements captured";
+    in-out property <string> scale-input: "25.5";
+    in-out property <string> tension-frequency-input: "82.4069";
+    in-out property <string> weight-input;
+    in property <string> tension-result: "Use the manufacturer's unit weight in kg/m.";
+    in property <float> strobe-phase: 0;
+    in property <string> profile-summary;
+    in property <[ProfileRow]> profile-rows;
+    in-out property <string> profile-name;
+    in-out property <string> profile-notes;
+    in-out property <string> profile-gauges;
+
+    callback toggle-listening;
+    callback select-preset(int);
+    callback select-target(int);
+    callback navigate(int);
+    callback search-presets(string);
+    callback save-custom(string, string);
+    callback delete-custom;
+    callback favorite;
+    callback save-settings(string, string, bool, bool);
+    callback reset-session;
+    callback capture-open;
+    callback capture-fretted;
+    callback capture-baseline;
+    callback compare-stability;
+    callback calculate-tension(string, string, string);
+    callback save-profile(string);
+    callback load-profile(int);
+    callback delete-profile(int);
+    callback new-profile;
+
+    VerticalLayout {
+        padding: 20px; spacing: 14px;
+        HorizontalLayout {
+            VerticalLayout { spacing: 2px;
+                Text { text: "NOCTAVE"; color: #b1f77a; font-size: 23px; font-weight: 800; letter-spacing: 2px; }
+                Label { text: root.page == 0 ? "TUNE ANYTHING. STAY IN THE MOMENT." : "YOUR INSTRUMENT. YOUR SOUND."; font-size: 9px; }
+            }
+            Text { text: root.reference-label; color: #a6b6ac; font-size: 12px; horizontal-alignment: right; vertical-alignment: center; }
+        }
+        if root.message != "": Rectangle {
+            min-height: 46px; background: #293022; border-radius: 10px;
+            Text { text: root.message; color: #e4eec9; wrap: word-wrap; x: 12px; width: parent.width - 24px; vertical-alignment: center; font-size: 12px; }
+        }
+        content := Rectangle {
+            vertical-stretch: 1;
+            if root.page == 0: ScrollView {
+                VerticalLayout { spacing: 14px; padding: 0px;
+                    ComboBox { model: root.preset-names; current-index <=> root.selected-preset; selected(value) => { root.select-preset(self.current-index); } }
+                    Rectangle { min-height: 320px; background: #141d18; border-radius: 20px;
+                        VerticalLayout { padding: 22px; spacing: 8px;
+                            Label { text: root.listening ? "LISTENING" : "MICROPHONE OFF"; horizontal-alignment: center; color: root.listening ? #b1f77a : #8c9c94; }
+                            Text { text: root.note; font-size: 78px; font-weight: 700; color: root.in-tune ? #b1f77a : #eef4ed; horizontal-alignment: center; }
+                            Text { text: root.cents-text; color: root.in-tune ? #b1f77a : #d4dfd6; font-size: 20px; horizontal-alignment: center; }
+                            Rectangle { height: 36px;
+                                Rectangle { x: 0px; y: 17px; height: 2px; width: parent.width; background: #33473a; }
+                                Rectangle { x: parent.width / 2 - 13px; y: 5px; width: 26px; height: 25px; background: #2a3d28; border-radius: 5px; }
+                                Rectangle { x: parent.width / 2; y: 0px; width: 1px; height: 36px; background: #b1f77a; }
+                                if root.has-pitch: Rectangle { x: (parent.width - 14px) * (max(-50, min(50, root.cents)) + 50) / 100; y: 11px; width: 14px; height: 14px; border-radius: 7px; background: root.in-tune ? #b1f77a : #f4c874; animate x { duration: 80ms; } }
+                            }
+                            HorizontalLayout { Label { text: "FLAT  −"; } Label { text: "+  SHARP"; horizontal-alignment: right; } }
+                            Text { text: root.frequency; color: #c8d5cb; font-size: 16px; horizontal-alignment: center; }
+                            Label { text: root.status; horizontal-alignment: center; wrap: word-wrap; }
+                        }
+                    }
+                    if root.strobe && root.has-pitch: Rectangle {
+                        height: 26px; clip: true; border-radius: 6px; background: #18291d;
+                        for stripe in 12: Rectangle { x: (stripe * 40px) - root.strobe-phase * 40px; width: 12px; height: parent.height; background: #b1f77a; }
+                    }
+                    HorizontalLayout {
+                        Action { text: root.listening ? "Pause microphone" : "Start tuning"; primary: true; clicked => { root.toggle-listening(); } }
+                        Action { text: "Reset"; horizontal-stretch: 0; width: 72px; clicked => { root.reset-session(); } }
+                    }
+                    HorizontalLayout { Label { text: root.session-summary; } Label { text: "Tap a string to lock"; horizontal-alignment: right; } }
+                    if root.paired-strings: Label { text: "Mute the paired string. Tap and tune each course member separately, especially matching unison pairs."; wrap: word-wrap; }
+                    for target[index] in root.targets: Rectangle {
+                        min-height: 42px; border-radius: 10px; background: target.active ? #273b28 : #16211b;
+                        border-width: target.active ? 1px : 0px; border-color: #7dae59;
+                        HorizontalLayout { padding: 10px; spacing: 10px;
+                            Text { text: target.label; color: target.tuned ? #b1f77a : #e6eee7; font-weight: 600; min-width: 58px; }
+                            Label { text: target.frequency; vertical-alignment: center; }
+                            Text { text: target.state; color: target.tuned ? #b1f77a : #aebdaf; horizontal-alignment: right; vertical-alignment: center; }
+                        }
+                        TouchArea { clicked => { root.select-target(index); } }
+                    }
+                    if root.targets.length > 0: Action { text: "Auto-detect string"; clicked => { root.select-target(-1); } }
+                    Label { text: root.source; wrap: word-wrap; }
+                    Rectangle { min-height: 142px; background: #141d18; border-radius: 12px;
+                        VerticalLayout { padding: 12px; spacing: 8px;
+                            Label { text: "SETUP MEASUREMENTS"; }
+                            HorizontalLayout {
+                                Action { text: "Open string"; enabled: root.has-pitch; clicked => { root.capture-open(); } }
+                                Action { text: "12th fret"; enabled: root.has-pitch; clicked => { root.capture-fretted(); } }
+                            }
+                            HorizontalLayout {
+                                Action { text: "Save baseline"; clicked => { root.capture-baseline(); } }
+                                Action { text: "Compare rescan"; clicked => { root.compare-stability(); } }
+                            }
+                            Label { text: root.capture-summary; wrap: word-wrap; }
+                        }
+                    }
+                    Label { text: "Audio stays on your device. All tuning is free."; horizontal-alignment: center; }
+                }
+            }
+            if root.page == 1: ScrollView {
+                content-width: self.width;
+                VerticalLayout { spacing: 14px; width: parent.width;
+                    Heading { text: "Your tuning library"; wrap: word-wrap; }
+                    Label { text: "Standard, alternate and extended-range tunings. Always free."; wrap: word-wrap; }
+                    LineEdit { placeholder-text: "Search guitar, bass, Drop D…"; text <=> root.search; edited => { root.search-presets(self.text); } }
+                    HorizontalLayout { Action { text: "Favorite current"; clicked => { root.favorite(); } } Action { text: "Delete custom"; clicked => { root.delete-custom(); } } }
+                    Action { text: root.custom-editor-open ? "Close custom editor" : "Create a custom tuning"; clicked => { root.custom-editor-open = !root.custom-editor-open; } }
+                    if root.custom-editor-open: Rectangle {
+                        min-height: 210px; background: #141d18; border-radius: 12px;
+                        VerticalLayout { padding: 12px; spacing: 10px;
+                            Heading { text: "Custom tuning"; font-size: 20px; }
+                            LineEdit { placeholder-text: "Name, e.g. My Drop C"; text <=> root.custom-name; }
+                            LineEdit { placeholder-text: "C2 G2 C3 F3 A3 D4"; text <=> root.custom-notes; }
+                            Label { text: "Enter notes in string order, with octaves. Use # or b for accidentals."; wrap: word-wrap; }
+                            Action { text: "Save custom tuning"; primary: true; clicked => { root.save-custom(root.custom-name, root.custom-notes); } }
+                        }
+                    }
+                    for preset in root.library: Rectangle {
+                        min-height: 66px; background: #16211b; border-radius: 12px;
+                        VerticalLayout { padding: 12px; spacing: 5px;
+                            Text { text: preset.title; color: #e6eee7; font-weight: 600; wrap: word-wrap; }
+                            Label { text: preset.subtitle; wrap: word-wrap; }
+                        }
+                        TouchArea { clicked => { root.select-preset(preset.index); root.navigate(0); } }
+                    }
+                }
+            }
+            if root.page == 2: ScrollView {
+                VerticalLayout { spacing: 16px;
+                    Heading { text: "Instrument setup"; }
+                    Label { text: "Capture reliable notes on the Tuner screen before using these tools."; wrap: word-wrap; }
+                    Text { text: "Intonation assistant"; color: #e6eee7; font-size: 18px; font-weight: 600; }
+                    Text { text: root.intonation-result; color: #b8c9bd; wrap: word-wrap; }
+                    Label { text: "Use the same string, normal playing pressure and fresh stable readings. Make small adjustments; retune and recheck."; wrap: word-wrap; }
+                    Text { text: "Tuning stability"; color: #e6eee7; font-size: 18px; font-weight: 600; }
+                    Text { text: root.stability-result; color: #b8c9bd; wrap: word-wrap; }
+                    Text { text: "String tension"; color: #e6eee7; font-size: 18px; font-weight: 600; }
+                    Label { text: "Scale length (inches)"; }
+                    LineEdit { text <=> root.scale-input; }
+                    Label { text: "Target frequency (Hz)"; }
+                    LineEdit { text <=> root.tension-frequency-input; }
+                    Label { text: "Manufacturer unit weight (kg/m)"; }
+                    LineEdit { text <=> root.weight-input; placeholder-text: "e.g. 0.0004"; }
+                    Action { text: "Calculate tension"; clicked => { root.calculate-tension(root.scale-input, root.tension-frequency-input, root.weight-input); } }
+                    Text { text: root.tension-result; color: #b1f77a; wrap: word-wrap; }
+                    Text { text: "Instrument profiles"; color: #e6eee7; font-size: 18px; font-weight: 600; }
+                    LineEdit { text <=> root.profile-name; placeholder-text: "Instrument name"; }
+                    LineEdit { text <=> root.profile-gauges; placeholder-text: "Gauges in target order · .046 .036 .026 .017 .013 .010"; }
+                    LineEdit { text <=> root.profile-notes; placeholder-text: "Setup notes"; }
+                    Label { text: "Uses the scale length above, current tuning and A4 reference."; wrap: word-wrap; }
+                    HorizontalLayout {
+                        Action { text: "Save profile"; clicked => { root.save-profile(root.profile-name); } }
+                        Action { text: "New profile"; clicked => { root.new-profile(); } }
+                    }
+                    Text { text: root.profile-summary; color: #b8c9bd; wrap: word-wrap; }
+                    for profile in root.profile-rows: Rectangle {
+                        min-height: 116px; background: #16211b; border-radius: 12px;
+                        VerticalLayout { padding: 12px; spacing: 8px;
+                            Text { text: profile.title; color: #e6eee7; font-weight: 600; }
+                            Label { text: profile.details; wrap: word-wrap; }
+                            HorizontalLayout { Action { text: "Load / edit"; clicked => { root.load-profile(profile.index); } } Action { text: "Delete"; clicked => { root.delete-profile(profile.index); } } }
+                        }
+                    }
+                }
+            }
+            if root.page == 3: ScrollView {
+                VerticalLayout { spacing: 16px;
+                    Heading { text: "Make it yours"; }
+                    Label { text: "Reference pitch · A4 frequency in Hz"; }
+                    LineEdit { text <=> root.reference-input; placeholder-text: "440"; }
+                    Label { text: "In-tune tolerance · cents"; }
+                    LineEdit { text <=> root.tolerance-input; placeholder-text: "3"; }
+                    CheckBox { text: "Prefer flat note names (Bb, Eb)"; checked <=> root.prefer-flats; }
+                    CheckBox { text: "Guided tuning · advance after a stable note"; checked <=> root.auto-advance; }
+                    CheckBox { text: "Show strobe movement"; checked <=> root.strobe; }
+                    Action { text: "Save settings"; primary: true; clicked => { root.save-settings(root.reference-input, root.tolerance-input, root.prefer-flats, root.auto-advance); } }
+                    Rectangle { min-height: 170px; background: #141d18; border-radius: 12px;
+                        VerticalLayout { padding: 16px; spacing: 10px;
+                            Text { text: "Tune anything."; color: #b1f77a; font-size: 22px; font-weight: 700; }
+                            Text { text: "All tuning is free. Advanced setup is Pro."; color: #e6eee7; wrap: word-wrap; }
+                            Label { text: "This development build includes setup tools for validation. No billing, ads, accounts or cloud audio processing."; wrap: word-wrap; }
+                            Label { text: "Noctave Tuner · 0.1.0"; }
+                        }
+                    }
+                }
+            }
+        }
+        Rectangle { height: 60px; border-radius: 16px; background: #17221b;
+            HorizontalLayout { padding: 6px; spacing: 4px;
+                for item[index] in ["Tuner", "Library", "Tools", "Settings"]: Rectangle {
+                    border-radius: 10px; background: root.page == index ? #2b4029 : transparent;
+                    Text { text: item; color: root.page == index ? #b1f77a : #8c9c94; horizontal-alignment: center; vertical-alignment: center; font-weight: root.page == index ? 700 : 400; font-size: 12px; }
+                    TouchArea { clicked => { root.navigate(index); } }
+                }
+            }
+        }
+    }
+}
