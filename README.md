@@ -103,7 +103,7 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace --all-targets
 ```
 
-The completed local checks passed **59 tests**, whole-workspace Clippy with all targets and `-D warnings`, and formatting. Eight headless screen renders at `440 × 860` and `360 × 740` were inspected and their layouts corrected. An ARM64 Android debug APK of approximately **61 MiB** was built and its signature, manifest, startup symbols, and 16 KiB native-library alignment verified. Generated binaries and the development tools under `.tools` are excluded from Git.
+The completed local checks passed **60 tests**, whole-workspace Clippy with all targets and `-D warnings`, and formatting. Eight headless screen renders at `440 × 860` and `360 × 740` were inspected and their layouts corrected. An ARM64 Android debug APK of approximately **61 MiB** was built and its signature, manifest, startup symbols, and 16 KiB native-library alignment verified. On 4 October 2026, the updated APK was installed over USB and opened successfully on an iQOO Z10R 5G running Android 16. Generated binaries and the development tools under `.tools` are excluded from Git.
 
 Tests cover note/calibration math, preset/course validity, guided selection, stereo PCM WAV input, synthetic pitch detection, FIR filtering, confidence and smoothing, setup calculations, and persistence safeguards. GitHub Actions is configured for Windows/Linux Rust checks and an ARM64 Android debug APK build; a remote CI run has not yet been verified. Physical Android microphone, lifecycle, latency, and battery testing remain unperformed. See [implementation status](docs/implementation-status.md) for the measured synthetic benchmark and its limits.
 

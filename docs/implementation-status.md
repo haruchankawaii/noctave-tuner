@@ -1,6 +1,6 @@
 # Implementation status
 
-Status date: **3 October 2026 (Asia/Jakarta)**. Version: **0.1.0 development build**.
+Status date: **4 October 2026 (Asia/Jakarta)**. Version: **0.1.0 development build**.
 
 The repository now contains executable application code, a shared Rust tuner engine, a Slint desktop/Android application, local persistence, and a pitch-analysis CLI. The implementation covers the core MVP and selected foundations from later milestones. Version `0.1.0` does not mean that every item in `planning.md`, or the real-device success criterion, has been completed.
 
@@ -37,7 +37,7 @@ No raw microphone audio is retained or sent over the network. Capture buffers an
 
 The project has unit and synthetic-audio suites for note conversion, calibration, tuning/course consistency, session behavior, DSP, YIN pitch detection, and setup/persistence logic. Synthetic cases exercise guitar/bass frequencies, different sample rates, harmonics, noise, and invalid inputs. The pitch CLI can process generated tones or WAV files and report synthetic benchmark results.
 
-The final local `cargo test --workspace` check passed **59 tests**: 8 application, 3 CLI, 10 DSP, 2 instrument, 10 pitch, 4 preset, 6 Pro, 7 storage, and 9 tuner-core tests. Whole-workspace Clippy with all targets and `-D warnings` passed, and formatting was clean. Coverage includes stereo PCM WAV input, six FIR filtering cases, calibrated session rendering, stale/paused setup-capture rejection, detector windows, settled measurements, profile identity/history preservation, explicit physical units, missing tuning/profile errors, uncertainty gating, saddle direction, tension scaling, atomic settings replacement on Windows, and preservation of invalid/future data and active state when persistence fails.
+The final local `cargo test --locked --workspace --all-targets` check passed **60 tests**: 9 application, 3 CLI, 10 DSP, 2 instrument, 10 pitch, 4 preset, 6 Pro, 7 storage, and 9 tuner-core tests. Whole-workspace Clippy with all targets and `-D warnings` passed, and formatting was clean. Coverage includes stereo PCM WAV input, six FIR filtering cases, calibrated session rendering, stale/paused setup-capture rejection, background interruption requiring a fresh listening request, detector windows, settled measurements, profile identity/history preservation, explicit physical units, missing tuning/profile errors, uncertainty gating, saddle direction, tension scaling, atomic settings replacement on Windows, and preservation of invalid/future data and active state when persistence fails.
 
 Eight headless renders covering all four screens at `440 × 860` and `360 × 740` were inspected, and layouts were corrected. These checks verify rendering with test data; they do not establish live microphone or Android accessibility behavior.
 
@@ -45,7 +45,9 @@ On the development Windows machine, YIN processing of six synthetic tones spanni
 
 An actual **ARM64 Android debug APK of approximately 61 MiB** was generated at `.tools/android-build/debug/apk/noctave-tuner.apk`. APK signature verification passed for v2/v3. Manifest inspection confirmed package `com.noctave.tuner`, version `0.1.0`, minimum API 26, target API 35, a native activity, microphone permission, and no `INTERNET` permission. The native startup exports and 16 KiB ELF load-segment alignment were also checked. Development tools and generated artifacts are ignored by Git; this is a development-signed package, not a production store release.
 
-The Android entry point, portrait metadata, permission bridge, lifecycle handling, packaging script, and GitHub Actions APK job are implemented. Build/install commands and tool versions are in [android.md](android.md). A remote GitHub Actions run has not yet been verified. Physical-phone installation, microphone, lifecycle, UX, and battery validation remain unperformed. Production store signing and publication have not been completed.
+On 4 October 2026, the updated debug APK was installed over USB on the primary user of an iQOO Z10R 5G (I2505), running Android 16 with ARM64 support. ADB reported a successful cold launch; the application process remained alive and its activity was in the foreground, with no startup failure found in the inspected application logs. This verifies installation and startup on that phone; live microphone accuracy and physical lifecycle, UX, latency, and battery testing remain unperformed. The updated build also fixes background interruption so returning to the foreground requires a fresh Start action instead of automatically reopening capture.
+
+The Android entry point, portrait metadata, permission bridge, lifecycle handling, packaging script, and GitHub Actions APK job are implemented. Build/install commands and tool versions are in [android.md](android.md). A remote GitHub Actions run has not yet been verified. Production store signing and publication have not been completed.
 
 ## Work required before a public release
 

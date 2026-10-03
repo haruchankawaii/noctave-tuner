@@ -343,10 +343,10 @@ fn report(ui: &MainWindow, action: impl FnOnce() -> anyhow::Result<&'static str>
 }
 
 pub fn run() -> anyhow::Result<()> {
-    run_with_foreground(Arc::new(AtomicBool::new(true)))
+    run_with_capture_gate(Arc::new(AtomicBool::new(true)))
 }
 
-fn run_with_foreground(foreground: Arc<AtomicBool>) -> anyhow::Result<()> {
+fn run_with_capture_gate(capture_gate: Arc<AtomicBool>) -> anyhow::Result<()> {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .try_init();
@@ -380,7 +380,7 @@ fn run_with_foreground(foreground: Arc<AtomicBool>) -> anyhow::Result<()> {
         recorded_complete: false,
         active_profile: None,
     };
-    let worker = Worker::start(initial.config()?, foreground.clone());
+    let worker = Worker::start(initial.config()?, capture_gate.clone());
     initial.commands = worker.commands.clone();
     let state = Rc::new(RefCell::new(initial));
     let shared = worker.snapshot.clone();
@@ -399,6 +399,7 @@ fn run_with_foreground(foreground: Arc<AtomicBool>) -> anyhow::Result<()> {
     {
         let weak = ui.as_weak();
         let commands = worker.commands.clone();
+        let capture_gate = capture_gate.clone();
         ui.on_toggle_listening(move || {
             if let Some(ui) = weak.upgrade() {
                 report(&ui, || {
@@ -406,7 +407,11 @@ fn run_with_foreground(foreground: Arc<AtomicBool>) -> anyhow::Result<()> {
                         noctave_platform::request_microphone()?;
                         return Ok("Allow microphone access, then tap Start tuning.");
                     }
-                    commands.send(Command::Listen(!ui.get_listening()))?;
+                    let listen = !ui.get_listening();
+                    if listen {
+                        capture_gate.store(true, Ordering::Release);
+                    }
+                    commands.send(Command::Listen(listen))?;
                     Ok("")
                 });
             }
@@ -815,7 +820,7 @@ fn run_with_foreground(foreground: Arc<AtomicBool>) -> anyhow::Result<()> {
 
     ui.run()?;
     timer.stop();
-    foreground.store(false, Ordering::Release);
+    capture_gate.store(false, Ordering::Release);
     drop(worker);
     Ok(())
 }
@@ -824,20 +829,20 @@ fn run_with_foreground(foreground: Arc<AtomicBool>) -> anyhow::Result<()> {
 #[unsafe(no_mangle)]
 pub fn android_main(app: slint::android::AndroidApp) {
     use slint::android::android_activity::{MainEvent, PollEvent};
-    let foreground = Arc::new(AtomicBool::new(true));
+    let capture_gate = Arc::new(AtomicBool::new(true));
     noctave_platform::initialize(app.clone());
-    let lifecycle = foreground.clone();
+    let lifecycle = capture_gate.clone();
     if let Err(error) = slint::android::init_with_event_listener(app, move |event| match event {
         PollEvent::Main(MainEvent::Pause | MainEvent::Stop | MainEvent::Destroy) => {
             lifecycle.store(false, Ordering::Release);
         }
-        PollEvent::Main(MainEvent::Resume { .. }) => {
-            lifecycle.store(true, Ordering::Release);
-        }
+        // Resume keeps this gate closed until the user presses Start again.
+        // Latching the stop also protects against a rapid Pause/Resume pair
+        // between two audio-worker iterations.
         _ => {}
     })
     .map_err(anyhow::Error::from)
-    .and_then(|_| run_with_foreground(foreground))
+    .and_then(|_| run_with_capture_gate(capture_gate))
     {
         tracing::error!(%error, "Noctave failed to start");
     }

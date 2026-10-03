@@ -15,8 +15,10 @@ The initial Android package was built locally on 2026-10-03 with these tools.
 Its APK v2/v3 signatures, ARM64 architecture, NativeActivity startup exports,
 microphone-only permission list and 16 KiB native-library load alignment were
 verified. The development APK is about 61 MiB after stripping packaged debug
-symbols; it is not a measurement of an optimized release package. Physical
-Android device testing has not been completed.
+symbols; it is not a measurement of an optimized release package. On 2026-10-04,
+an updated APK was installed over USB and opened successfully on an iQOO Z10R 5G
+(I2505) running Android 16. Live microphone and physical lifecycle, latency,
+and battery testing have not been completed.
 
 ## Tes langsung di HP
 

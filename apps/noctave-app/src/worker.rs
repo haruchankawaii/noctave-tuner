@@ -70,11 +70,11 @@ pub struct Worker {
 }
 
 impl Worker {
-    pub fn start(config: Config, foreground: Arc<AtomicBool>) -> Self {
+    pub fn start(config: Config, capture_gate: Arc<AtomicBool>) -> Self {
         let (commands, receiver) = mpsc::channel();
         let snapshot = Arc::new(Mutex::new(Snapshot::default()));
         let shared = snapshot.clone();
-        let handle = thread::spawn(move || process(config, foreground, receiver, shared));
+        let handle = thread::spawn(move || process(config, capture_gate, receiver, shared));
         Self {
             commands,
             snapshot,
@@ -108,7 +108,7 @@ fn publish(shared: &Mutex<Snapshot>, snapshot: &mut Snapshot) {
 
 fn process(
     mut config: Config,
-    foreground: Arc<AtomicBool>,
+    capture_gate: Arc<AtomicBool>,
     receiver: mpsc::Receiver<Command>,
     shared: Arc<Mutex<Snapshot>>,
 ) {
@@ -201,7 +201,7 @@ fn process(
             latest.states = tuner.string_states().to_vec();
             publish(&shared, &mut latest);
         }
-        let enabled = requested && foreground.load(Ordering::Acquire);
+        let enabled = capture_requested(&mut requested, capture_gate.load(Ordering::Acquire));
         if !enabled && capture.is_some() {
             capture = None;
             decimator = None;
@@ -329,6 +329,15 @@ fn process(
     }
 }
 
+fn capture_requested(requested: &mut bool, gate_open: bool) -> bool {
+    if !gate_open {
+        // A lifecycle interruption ends the request rather than merely
+        // suspending the stream. A new Start command is required afterward.
+        *requested = false;
+    }
+    *requested
+}
+
 fn frame_len(sample_rate: u32, config: &Config) -> usize {
     let cycles = (sample_rate as f32 * 3.0 / config.min_hz) as usize;
     let profile = sample_rate as usize * config.window_ms as usize / 1000;
@@ -367,6 +376,25 @@ fn stable_measurement(recent: &std::collections::VecDeque<(f32, f32)>) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_interrupt_requires_a_fresh_listening_request() {
+        let mut requested = false;
+        assert!(!capture_requested(&mut requested, true));
+
+        requested = true;
+        assert!(capture_requested(&mut requested, true));
+        assert!(!capture_requested(&mut requested, false));
+
+        // Even if the gate reopens, returning to the foreground alone must
+        // not revive the listening request from the previous session.
+        assert!(!capture_requested(&mut requested, true));
+        requested = true;
+        assert!(capture_requested(&mut requested, true));
+
+        requested = false;
+        assert!(!capture_requested(&mut requested, true));
+    }
 
     #[test]
     fn setup_requires_repeated_settled_measurements() {
