@@ -4,7 +4,9 @@
 //! floating point convention, approximately `-1.0..=1.0`.
 
 use std::f32::consts::PI;
+mod quality;
 mod resample;
+pub use quality::{SignalDecision, SignalEnvelope, SignalQualityGate};
 pub use resample::FirDecimator;
 
 /// Root-mean-square amplitude. Empty input has zero energy; non-finite input

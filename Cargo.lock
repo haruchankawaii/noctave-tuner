@@ -2686,6 +2686,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "i-slint-backend-testing",
+ "i-slint-core",
  "noctave-audio",
  "noctave-dsp",
  "noctave-instruments",

@@ -1,11 +1,44 @@
-import { ComboBox, LineEdit, CheckBox, ScrollView, Palette } from "std-widgets.slint";
+import { LineEdit, CheckBox, ScrollView, Palette } from "std-widgets.slint";
 
-export struct TargetRow { label: string, frequency: string, state: string, active: bool, tuned: bool }
+export struct HeadstockRoute { valid: bool, nut-x: float, nut-y: float, peg-x: float, peg-y: float, left: bool, row: int }
+export struct TargetRow { label: string, note: string, number: string, frequency: string, state: string, active: bool, tuned: bool, route: HeadstockRoute }
 export struct PresetRow { title: string, subtitle: string, index: int }
 export struct ProfileRow { title: string, details: string, index: int }
 
-component Label inherits Text { color: #8c9c94; font-size: 12px; }
-component Heading inherits Text { color: #f0f5ef; font-size: 24px; font-weight: 700; }
+component Label inherits Text { color: #90a498; font-size: 12px; }
+component Heading inherits Text { color: #edf4ec; font-size: 28px; font-weight: 600; letter-spacing: -0.5px; }
+component SectionLabel inherits Text { color: #90a498; font-size: 10px; font-weight: 600; letter-spacing: 1.6px; }
+component Rule inherits Rectangle { height: 1px; background: #25372c; }
+global GesturePointer {
+    in-out property <int> touch-finger-id: 0;
+}
+component GestureTouchArea inherits TouchArea {
+    callback accepted-tap;
+    clicked => {
+        if abs(self.mouse-x - self.pressed-x) <= 8px && abs(self.mouse-y - self.pressed-y) <= 8px {
+            root.accepted-tap();
+        }
+    }
+    pointer-event(event) => {
+        if event.kind == PointerEventKind.down || event.kind == PointerEventKind.move {
+            GesturePointer.touch-finger-id = event.touch-finger-id;
+        }
+    }
+}
+component Entry inherits LineEdit {
+    in property <bool> active: true;
+    enabled: root.active;
+    callback focus-status(bool);
+    changed has-focus => { root.focus-status(self.has-focus); }
+}
+component EditDismissArea inherits TouchArea {
+    callback dismiss;
+    clicked => {
+        if abs(self.mouse-x - self.pressed-x) <= 8px && abs(self.mouse-y - self.pressed-y) <= 8px {
+            root.dismiss();
+        }
+    }
+}
 component Action inherits Rectangle {
     in property <string> text;
     in property <bool> primary: false;
@@ -16,10 +49,35 @@ component Action inherits Rectangle {
     accessible-enabled: root.enabled;
     accessible-action-default => { if root.enabled { root.clicked(); } }
     min-height: 46px;
-    border-radius: 12px;
-    background: !enabled ? #1a2420 : primary ? #b1f77a : touch.has-hover ? #283a30 : #1c2a23;
-    Text { text: root.text; color: !root.enabled ? #627269 : root.primary ? #14220e : #e4eee6; font-size: 14px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
-    touch := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
+    border-radius: 8px;
+    border-width: root.primary ? 0px : 1px;
+    border-color: #314737;
+    background: !enabled ? #17221b : primary ? #b1f77a : touch.has-hover ? #263b2b : #152219;
+    Text { text: root.text; color: !root.enabled ? #627269 : root.primary ? #13200d : #dde8db; font-size: 13px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+    touch := GestureTouchArea { enabled: root.enabled; accepted-tap => { root.clicked(); } }
+}
+
+component StringKey inherits Rectangle {
+    in property <string> note;
+    in property <string> number;
+    in property <bool> active;
+    in property <bool> locked;
+    in property <bool> tuned;
+    in property <bool> compact: false;
+    callback clicked;
+    accessible-role: button;
+    accessible-label: "Lock string " + root.number + ", " + root.note;
+    accessible-action-default => { root.clicked(); }
+    border-radius: self.height / 2;
+    border-width: root.locked ? 1.5px : 1px;
+    border-color: root.locked ? #b1f77a : root.active ? #5f8a4b : #2a4030;
+    background: root.locked ? #2a4124 : root.active ? #20341f : touch.has-hover ? #263b29 : #15231b;
+    VerticalLayout { padding-left: 3px; padding-right: 3px; padding-top: 4px; padding-bottom: 5px; spacing: 0px;
+        Text { text: root.number; color: root.locked ? #b1f77a : #83967c; font-size: root.compact ? 7px : 8px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; height: root.compact ? 14px : 10px; wrap: word-wrap; }
+        Text { text: root.note; color: root.locked || root.tuned ? #b1f77a : #edf4ec; font-size: root.compact ? 14px : 17px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+    }
+    Rectangle { x: (parent.width - self.width) / 2; y: 2px; width: 3px; height: 3px; border-radius: 1.5px; background: root.tuned ? #b1f77a : transparent; }
+    touch := GestureTouchArea { accepted-tap => { root.clicked(); } }
 }
 
 export component MainWindow inherits Window {
@@ -33,7 +91,33 @@ export component MainWindow inherits Window {
     default-font-family: "Segoe UI";
     default-font-size: 14px;
 
+    in property <float> safe-top: root.safe-area-insets.top / 1px;
+    in property <float> platform-bottom-inset: 0;
+    in property <float> safe-bottom: max(root.safe-area-insets.bottom / 1px, root.platform-bottom-inset);
+    in property <bool> guitar-mode: false;
+    in property <bool> bass-mode: false;
+    in property <string> instrument-visual: "electric-guitar-6";
+    private property <bool> headstock-mode: root.guitar-mode || root.bass-mode || root.instrument-visual == "violin" || root.instrument-visual == "ukulele-concert" || root.instrument-visual == "ukulele-tenor";
+    private property <bool> electric-headstock: root.instrument-visual == "electric-guitar-6" || root.instrument-visual == "electric-guitar-7" || root.instrument-visual == "electric-guitar-8" || root.instrument-visual == "electric-guitar-9";
+    private property <int> headstock-rows: (root.targets.length + 1) / 2;
+    in property <int> locked-target: -1;
+    in property <string> tuning-title: "E Standard";
+    in property <string> instrument-title: "Guitar · 6 strings";
+    in-out property <bool> drawer-open: false;
+    private property <bool> editing-focused: false;
+    changed drawer-open => { navigation-focus.focus(); root.editing-focused = false; }
+    in-out property <bool> advanced-tools-open: false;
     in-out property <int> page: 0;
+    private property <length> page-drag: 0px;
+    private property <int> gesture-start-page: -1;
+    private property <length> gesture-start-scroll: 0px;
+    private property <bool> gesture-scrolled: false;
+    private property <length> active-scroll-offset: root.page == 0 ? tuner-scroll.content-y
+        : root.page == 1 ? library-scroll.content-y
+        : root.page == 2 ? tools-scroll.content-y : settings-scroll.content-y;
+    out property <float> active-scroll-position: root.active-scroll-offset / 1px;
+    out property <bool> can-scroll-gesture: !root.drawer-open && !root.editing-focused;
+    changed page => { navigation-focus.focus(); root.editing-focused = false; root.page-drag = 0px; }
     in-out property <bool> listening: false;
     in-out property <bool> prefer-flats: false;
     in-out property <bool> auto-advance: false;
@@ -59,6 +143,7 @@ export component MainWindow inherits Window {
     in-out property <string> custom-name;
     in-out property <string> custom-notes;
     in-out property <bool> custom-editor-open: false;
+    changed custom-editor-open => { if !root.custom-editor-open { root.editing-focused = false; } }
     in-out property <string> search;
     in property <string> intonation-result: "Capture an open string, then the same string at the 12th fret.";
     in property <string> stability-result: "Save a baseline, play your instrument, then compare a rescan.";
@@ -78,6 +163,7 @@ export component MainWindow inherits Window {
     callback select-preset(int);
     callback select-target(int);
     callback navigate(int);
+    callback short-vertical-flick(float, float, float, int);
     callback search-presets(string);
     callback save-custom(string, string);
     callback delete-custom;
@@ -94,174 +180,436 @@ export component MainWindow inherits Window {
     callback delete-profile(int);
     callback new-profile;
 
+    navigation-focus := FocusScope { x: 0px; y: 0px; width: 0px; height: 0px; focus-on-click: false; focus-on-tab-navigation: false; }
+    function dismiss-editing() {
+        navigation-focus.focus();
+        root.editing-focused = false;
+    }
+    EditDismissArea {
+        enabled: root.editing-focused && !root.drawer-open;
+        dismiss => { root.dismiss-editing(); }
+    }
+
     VerticalLayout {
-        padding: 20px; spacing: 14px;
-        HorizontalLayout {
-            VerticalLayout { spacing: 2px;
-                Text { text: "NOCTAVE"; color: #b1f77a; font-size: 23px; font-weight: 800; letter-spacing: 2px; }
-                Label { text: root.page == 0 ? "TUNE ANYTHING. STAY IN THE MOMENT." : "YOUR INSTRUMENT. YOUR SOUND."; font-size: 9px; }
+        padding-left: 20px; padding-right: 20px;
+        padding-top: 16px + root.safe-top * 1px;
+        padding-bottom: 10px + root.safe-bottom * 1px;
+        spacing: 14px;
+        HorizontalLayout { min-height: 40px; spacing: 12px;
+            Rectangle { width: 32px; height: 40px; horizontal-stretch: 0;
+                Rectangle { x: 2px; y: 13px; width: 22px; height: 1.5px; background: #b1f77a; }
+                Rectangle { x: 2px; y: 21px; width: 16px; height: 1.5px; background: #b1f77a; }
+                accessible-role: button; accessible-label: "Open instrument selector";
+                accessible-action-default => { root.drawer-open = true; }
+                TouchArea { clicked => { root.drawer-open = true; } }
             }
-            Text { text: root.reference-label; color: #a6b6ac; font-size: 12px; horizontal-alignment: right; vertical-alignment: center; }
+            Text { text: "noctave"; color: #b1f77a; font-size: 27px; font-weight: 650; letter-spacing: -1px; vertical-alignment: center; }
+            Rectangle { horizontal-stretch: 0; width: 97px; height: 28px; border-radius: 14px; border-width: 1px; border-color: #293c2e; vertical-stretch: 0;
+                Text { text: root.reference-label; color: #a4b69f; font-size: 10px; horizontal-alignment: center; vertical-alignment: center; }
+            }
         }
         if root.message != "": Rectangle {
-            min-height: 46px; background: #293022; border-radius: 10px;
-            Text { text: root.message; color: #e4eec9; wrap: word-wrap; x: 12px; width: parent.width - 24px; vertical-alignment: center; font-size: 12px; }
+            min-height: 48px; background: #26331d; border-radius: 8px;
+            Text { text: root.message; color: #e0edc7; wrap: word-wrap; x: 12px; width: parent.width - 24px; vertical-alignment: center; font-size: 12px; }
         }
-        content := Rectangle {
+        gesture-observer := TouchArea {
             vertical-stretch: 1;
-            if root.page == 0: ScrollView {
-                VerticalLayout { spacing: 14px; padding: 0px;
-                    ComboBox { model: root.preset-names; current-index <=> root.selected-preset; selected(value) => { root.select-preset(self.current-index); } }
-                    Rectangle { min-height: 320px; background: #141d18; border-radius: 20px;
-                        VerticalLayout { padding: 22px; spacing: 8px;
-                            Label { text: root.listening ? "LISTENING" : "MICROPHONE OFF"; horizontal-alignment: center; color: root.listening ? #b1f77a : #8c9c94; }
-                            Text { text: root.note; font-size: 78px; font-weight: 700; color: root.in-tune ? #b1f77a : #eef4ed; horizontal-alignment: center; }
-                            Text { text: root.cents-text; color: root.in-tune ? #b1f77a : #d4dfd6; font-size: 20px; horizontal-alignment: center; }
-                            Rectangle { height: 36px;
-                                Rectangle { x: 0px; y: 17px; height: 2px; width: parent.width; background: #33473a; }
-                                Rectangle { x: parent.width / 2 - 13px; y: 5px; width: 26px; height: 25px; background: #2a3d28; border-radius: 5px; }
-                                Rectangle { x: parent.width / 2; y: 0px; width: 1px; height: 36px; background: #b1f77a; }
-                                if root.has-pitch: Rectangle { x: (parent.width - 14px) * (max(-50, min(50, root.cents)) + 50) / 100; y: 11px; width: 14px; height: 14px; border-radius: 7px; background: root.in-tune ? #b1f77a : #f4c874; animate x { duration: 80ms; } }
-                            }
-                            HorizontalLayout { Label { text: "FLAT  −"; } Label { text: "+  SHARP"; horizontal-alignment: right; } }
-                            Text { text: root.frequency; color: #c8d5cb; font-size: 16px; horizontal-alignment: center; }
-                            Label { text: root.status; horizontal-alignment: center; wrap: word-wrap; }
+            enabled: !root.drawer-open && !root.editing-focused;
+            changed has-hover => {
+                if self.has-hover {
+                    root.gesture-start-page = root.page;
+                    root.gesture-start-scroll = root.active-scroll-offset;
+                    root.gesture-scrolled = false;
+                    GesturePointer.touch-finger-id = 0;
+                } else if GesturePointer.touch-finger-id > 0
+                    && root.can-scroll-gesture && root.page == root.gesture-start-page && !root.gesture-scrolled
+                    && abs(root.active-scroll-offset - root.gesture-start-scroll) < 0.5px
+                    && abs(self.mouse-y - content.pressed-position.y) > 8px
+                    && abs(self.mouse-y - content.pressed-position.y) > abs(self.mouse-x - content.pressed-position.x) * 1.4 {
+                    // A native flick can finish before the horizontal recognizer
+                    // forwards its deferred press. Reuse native wheel bounds and
+                    // easing only when native panning never moved this page.
+                    root.short-vertical-flick((self.mouse-y - content.pressed-position.y) / 1px,
+                        root.width / 2px, (self.y + self.height / 2) / 1px, root.page);
+                }
+            }
+        content := SwipeGestureHandler {
+            enabled: !root.drawer-open && !root.editing-focused;
+            handle-swipe-left: root.page < 3 && abs(gesture-observer.mouse-x - self.pressed-position.x) > abs(gesture-observer.mouse-y - self.pressed-position.y) * 1.4;
+            handle-swipe-right: root.page > 0 && abs(gesture-observer.mouse-x - self.pressed-position.x) > abs(gesture-observer.mouse-y - self.pressed-position.y) * 1.4;
+            moved => {
+                if self.swiping {
+                    root.page-drag = max(-self.width, min(self.width, self.current-position.x - self.pressed-position.x));
+                }
+            }
+            cancelled => { root.page-drag = 0px; }
+            swiped => {
+                if abs(self.current-position.x - self.pressed-position.x) >= max(60px, self.width * 0.22)
+                    && abs(self.current-position.x - self.pressed-position.x) > abs(self.current-position.y - self.pressed-position.y) * 1.4 {
+                    root.navigate(max(0, min(3, root.page + (self.current-position.x < self.pressed-position.x ? 1 : -1))));
+                }
+                root.page-drag = 0px;
+            }
+            Rectangle { x: 0px; y: 0px; width: parent.width; height: parent.height; clip: true;
+            tuner-scroll := ScrollView {
+                x: -root.page * parent.width + root.page-drag; y: 0px; width: parent.width; height: parent.height;
+                visible: self.x < parent.width && self.x + self.width > 0px;
+                animate x { duration: content.swiping ? 0ms : 260ms; easing: ease-in-out; }
+                opacity: root.page == 0 ? 1 : 0.86;
+                animate opacity { duration: 260ms; }
+                enabled: root.page == 0;
+                vertical-scrollbar-policy: always-off; horizontal-scrollbar-policy: always-off;
+                content-width: self.width;
+                content-height: max(self.visible-height, tuner-content.preferred-height);
+                scrolled => { root.gesture-scrolled = true; if !content.swiping { content.cancel(); } }
+                // Keep early moves in the child path while the page recognizer
+                // defers a press. Flickable then receives the original press
+                // and takes ownership of vertical panning, including blank areas.
+                GestureTouchArea { width: tuner-scroll.visible-width; height: tuner-scroll.content-height; }
+                tuner-content := VerticalLayout { x: 0px; y: 0px; width: parent.width; height: self.preferred-height; spacing: 16px; padding: 0px;
+                    VerticalLayout { spacing: 4px;
+                        SectionLabel { text: root.instrument-title; }
+                        Text { text: root.tuning-title; color: #edf4ec; font-size: 22px; font-weight: 600; wrap: word-wrap; }
+                    }
+                    Rectangle { height: 222px;
+                        SectionLabel { y: 2px; width: parent.width; text: root.locked-target >= 0 ? "STRING " + root.targets[root.locked-target].number + " LOCKED · " + root.targets[root.locked-target].note : !root.listening ? "READY WHEN YOU ARE" : "LISTENING FOR YOUR STRING"; horizontal-alignment: center; color: root.listening || root.locked-target >= 0 ? #b1f77a : #90a498; }
+                        Text { y: 15px; height: 90px; width: parent.width; text: root.note; font-size: 80px; font-weight: 600; letter-spacing: -4px; color: root.in-tune ? #b1f77a : #edf4ec; horizontal-alignment: center; vertical-alignment: center; }
+                        Text { y: 106px; height: 22px; width: parent.width; text: root.cents-text; color: root.in-tune ? #b1f77a : #d6e4d2; font-size: 16px; horizontal-alignment: center; }
+                        Rectangle { x: 7px; y: 143px; width: parent.width - 14px; height: 37px;
+                            Rectangle { x: parent.width / 2 - 12px; width: 24px; height: 30px; border-radius: 4px; background: #223722; }
+                            for tick in 21: Rectangle { x: tick * (parent.width - 1px) / 20; y: tick == 10 ? 0px : Math.mod(tick, 5) == 0 ? 8px : 13px; width: 1px; height: tick == 10 ? 30px : Math.mod(tick, 5) == 0 ? 17px : 7px; background: tick == 10 ? #b1f77a : #426046; }
+                            if root.has-pitch: Rectangle { x: (parent.width - 6px) * (max(-50, min(50, root.cents)) + 50) / 100; y: 4px; width: 6px; height: 22px; border-radius: 3px; background: root.in-tune ? #b1f77a : #e4c281; animate x { duration: 100ms; } }
+                            Label { x: 0px; y: 32px; text: "−50"; font-size: 10px; }
+                            Label { y: 32px; x: parent.width - self.width; text: "+50"; font-size: 10px; }
                         }
+                        Text { y: 184px; height: 18px; width: parent.width; text: root.frequency; color: #bacbb6; font-size: 14px; horizontal-alignment: center; }
+                        Label { y: 205px; width: parent.width; height: 17px; text: root.status; horizontal-alignment: center; wrap: word-wrap; font-size: 11px; }
                     }
                     if root.strobe && root.has-pitch: Rectangle {
-                        height: 26px; clip: true; border-radius: 6px; background: #18291d;
+                        height: 20px; clip: true; border-radius: 4px; background: #18291d;
                         for stripe in 12: Rectangle { x: (stripe * 40px) - root.strobe-phase * 40px; width: 12px; height: parent.height; background: #b1f77a; }
                     }
-                    HorizontalLayout {
-                        Action { text: root.listening ? "Pause microphone" : "Start tuning"; primary: true; clicked => { root.toggle-listening(); } }
-                        Action { text: "Reset"; horizontal-stretch: 0; width: 72px; clicked => { root.reset-session(); } }
-                    }
-                    HorizontalLayout { Label { text: root.session-summary; } Label { text: "Tap a string to lock"; horizontal-alignment: right; } }
-                    if root.paired-strings: Label { text: "Mute the paired string. Tap and tune each course member separately, especially matching unison pairs."; wrap: word-wrap; }
-                    for target[index] in root.targets: Rectangle {
-                        min-height: 42px; border-radius: 10px; background: target.active ? #273b28 : #16211b;
-                        border-width: target.active ? 1px : 0px; border-color: #7dae59;
-                        HorizontalLayout { padding: 10px; spacing: 10px;
-                            Text { text: target.label; color: target.tuned ? #b1f77a : #e6eee7; font-weight: 600; min-width: 58px; }
-                            Label { text: target.frequency; vertical-alignment: center; }
-                            Text { text: target.state; color: target.tuned ? #b1f77a : #aebdaf; horizontal-alignment: right; vertical-alignment: center; }
-                        }
-                        TouchArea { clicked => { root.select-target(index); } }
-                    }
-                    if root.targets.length > 0: Action { text: "Auto-detect string"; clicked => { root.select-target(-1); } }
-                    Label { text: root.source; wrap: word-wrap; }
-                    Rectangle { min-height: 142px; background: #141d18; border-radius: 12px;
-                        VerticalLayout { padding: 12px; spacing: 8px;
-                            Label { text: "SETUP MEASUREMENTS"; }
-                            HorizontalLayout {
-                                Action { text: "Open string"; enabled: root.has-pitch; clicked => { root.capture-open(); } }
-                                Action { text: "12th fret"; enabled: root.has-pitch; clicked => { root.capture-fretted(); } }
+                    if root.targets.length > 0: VerticalLayout { spacing: 10px;
+                        HorizontalLayout {
+                            SectionLabel { text: root.session-summary != "" ? root.session-summary : "STRING SELECT"; vertical-alignment: center; font-size: 9px; letter-spacing: 1px; }
+                            Rectangle { width: 80px; height: 32px; horizontal-stretch: 0; border-radius: 16px; border-width: 1px; border-color: root.locked-target < 0 ? #80b65b : #314737; background: root.locked-target < 0 ? #243c22 : transparent;
+                                Text { text: "AUTO"; color: root.locked-target < 0 ? #b1f77a : #98ad90; font-size: 11px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+                                accessible-role: button; accessible-label: "Unlock string and auto-detect";
+                                accessible-action-default => { root.select-target(-1); }
+                                GestureTouchArea { accepted-tap => { root.select-target(-1); } }
                             }
-                            HorizontalLayout {
-                                Action { text: "Save baseline"; clicked => { root.capture-baseline(); } }
-                                Action { text: "Compare rescan"; clicked => { root.compare-stability(); } }
-                            }
-                            Label { text: root.capture-summary; wrap: word-wrap; }
                         }
+                        if root.headstock-mode: Rectangle {
+                            height: max(244px, root.headstock-rows * 51px + 48px);
+                            border-radius: 16px; background: #111c15; border-width: 1px; border-color: #243b2a;
+                            headstock-frame := Rectangle {
+                                property <float> aspect: root.instrument-visual == "acoustic-guitar-12" ? 160 / 330 : 160 / 300;
+                                width: min(124px, parent.width - 2 * min(98px, (parent.width - 122px) / 2) - 28px);
+                                height: parent.height - 32px;
+                                x: (parent.width - self.width) / 2;
+                                y: 7px;
+                            headstock-art := Image {
+                                source: root.instrument-visual == "classical-guitar-6" ? @image-url("assets/classical-guitar-6.svg")
+                                    : root.instrument-visual == "acoustic-guitar-6" ? @image-url("assets/acoustic-guitar-6.svg")
+                                    : root.instrument-visual == "acoustic-guitar-12" ? @image-url("assets/acoustic-guitar-12.svg")
+                                    : root.instrument-visual == "electric-guitar-7" ? @image-url("assets/electric-guitar-7.svg")
+                                    : root.instrument-visual == "electric-guitar-8" ? @image-url("assets/electric-guitar-8.svg")
+                                    : root.instrument-visual == "electric-guitar-9" ? @image-url("assets/electric-guitar-9.svg")
+                                    : root.instrument-visual == "bass-4" ? @image-url("assets/bass-4.svg")
+                                    : root.instrument-visual == "bass-5" ? @image-url("assets/bass-5.svg")
+                                    : root.instrument-visual == "bass-6" ? @image-url("assets/bass-6.svg")
+                                    : root.instrument-visual == "violin" ? @image-url("assets/violin.svg")
+                                    : root.instrument-visual == "ukulele-concert" ? @image-url("assets/ukulele-concert.svg")
+                                    : root.instrument-visual == "ukulele-tenor" ? @image-url("assets/ukulele-tenor.svg")
+                                    : @image-url("assets/electric-guitar-6.svg");
+                                width: min(parent.width, parent.height * headstock-frame.aspect);
+                                height: self.width / headstock-frame.aspect;
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                image-fit: contain;
+                            }
+                            for target[index] in root.targets: Rectangle {
+                                x: headstock-art.x; y: headstock-art.y; width: headstock-art.width; height: headstock-art.height;
+                                visible: target.route.valid && (root.locked-target == index || target.active);
+                                Path {
+                                    width: parent.width; height: parent.height;
+                                    viewbox-width: parent.width / 1px; viewbox-height: parent.height / 1px;
+                                    fit: preserve; fill: transparent;
+                                    stroke: #b1f77a; stroke-width: 1.4px;
+                                    MoveTo { x: target.route.peg-x * parent.width / 1px; y: target.route.peg-y * parent.height / 1px; }
+                                    LineTo { x: target.route.nut-x * parent.width / 1px; y: target.route.nut-y * parent.height / 1px; }
+                                    LineTo { x: target.route.nut-x * parent.width / 1px; y: parent.height / 1px * 0.98; }
+                                }
+                                Rectangle { x: target.route.peg-x * parent.width - 4px; y: target.route.peg-y * parent.height - 4px; width: 8px; height: 8px; border-radius: 4px; background: #152219; border-width: 1.5px; border-color: #b1f77a; }
+                            }
+                            }
+                            for target[index] in root.targets: StringKey {
+                                property <int> middle: (root.targets.length + 1) / 2;
+                                property <length> column-width: min(98px, (parent.width - 122px) / 2);
+                                property <bool> key-left: root.electric-headstock || !target.route.valid ? index < middle : target.route.left;
+                                property <int> key-row: root.electric-headstock || !target.route.valid ? index < middle ? middle - 1 - index : index - middle : target.route.row;
+                                x: self.key-left ? 12px + (self.column-width - self.width) / 2 : parent.width - self.width - 12px - (self.column-width - self.width) / 2;
+                                y: 22px + self.key-row * 51px;
+                                width: 46px; height: 46px;
+                                note: target.note; number: target.number; active: target.active; tuned: target.tuned; locked: root.locked-target == index; compact: root.paired-strings;
+                                clicked => { root.select-target(index); }
+                            }
+                            SectionLabel { y: parent.height - 22px; width: parent.width; text: root.locked-target >= 0 ? "STRING LOCKED · TAP AUTO TO RELEASE" : "TAP A STRING TO KEEP IT LOCKED"; font-size: 8px; letter-spacing: 0.8px; horizontal-alignment: center; }
+                        }
+                        if !root.headstock-mode: VerticalLayout { spacing: 0px;
+                            for target[index] in root.targets: Rectangle {
+                                height: 55px; background: root.locked-target == index ? #263d23 : target.active ? #172c1c : transparent;
+                                border-radius: 6px;
+                                HorizontalLayout { padding-left: 10px; padding-right: 10px; spacing: 12px;
+                                    Text { text: target.label; color: target.tuned || root.locked-target == index ? #b1f77a : #e0eadd; font-weight: 600; vertical-alignment: center; }
+                                    Label { text: target.frequency; font-size: 11px; vertical-alignment: center; horizontal-alignment: right; }
+                                    Text { text: root.locked-target == index ? "LOCK" : target.tuned ? "✓" : "·"; color: target.tuned || root.locked-target == index ? #b1f77a : #7f977b; font-size: 10px; vertical-alignment: center; horizontal-stretch: 0; }
+                                }
+                                Rectangle { y: parent.height - 1px; width: parent.width; height: 1px; background: #223527; }
+                                accessible-role: button; accessible-label: "Lock " + target.label;
+                                accessible-action-default => { root.select-target(index); }
+                                GestureTouchArea { accepted-tap => { root.select-target(index); } }
+                            }
+                        }
+                        if root.paired-strings: Label { text: "Mute the paired string. Lock and tune each member separately."; wrap: word-wrap; }
                     }
-                    Label { text: "Audio stays on your device. All tuning is free."; horizontal-alignment: center; }
+                    Rule { }
+                    Rectangle { height: 36px;
+                        SectionLabel { text: "SETUP MEASUREMENTS"; vertical-alignment: center; height: parent.height; }
+                        Text { text: root.advanced-tools-open ? "−" : "+"; color: #b1f77a; font-size: 24px; width: 32px; x: parent.width - self.width; vertical-alignment: center; horizontal-alignment: right; height: parent.height; }
+                        accessible-role: button; accessible-label: root.advanced-tools-open ? "Hide setup measurements" : "Show setup measurements";
+                        accessible-action-default => { root.advanced-tools-open = !root.advanced-tools-open; }
+                        GestureTouchArea { accepted-tap => { root.advanced-tools-open = !root.advanced-tools-open; } }
+                    }
+                    if root.advanced-tools-open: VerticalLayout { spacing: 10px;
+                        HorizontalLayout { spacing: 10px;
+                            Action { text: "Open string"; enabled: root.has-pitch; clicked => { root.capture-open(); } }
+                            Action { text: "12th fret"; enabled: root.has-pitch; clicked => { root.capture-fretted(); } }
+                        }
+                        HorizontalLayout { spacing: 10px;
+                            Action { text: "Save baseline"; clicked => { root.capture-baseline(); } }
+                            Action { text: "Compare rescan"; clicked => { root.compare-stability(); } }
+                        }
+                        Label { text: root.capture-summary; wrap: word-wrap; }
+                        Label { text: "View setup results in Tools."; }
+                    }
+                    Label { text: root.source; wrap: word-wrap; font-size: 10px; horizontal-alignment: center; }
                 }
             }
-            if root.page == 1: ScrollView {
+            library-scroll := ScrollView {
+                x: (1 - root.page) * parent.width + root.page-drag; y: 0px; width: parent.width; height: parent.height;
+                visible: self.x < parent.width && self.x + self.width > 0px;
+                animate x { duration: content.swiping ? 0ms : 260ms; easing: ease-in-out; }
+                opacity: root.page == 1 ? 1 : 0.86;
+                animate opacity { duration: 260ms; }
+                enabled: root.page == 1;
                 content-width: self.width;
-                VerticalLayout { spacing: 14px; width: parent.width;
-                    Heading { text: "Your tuning library"; wrap: word-wrap; }
-                    Label { text: "Standard, alternate and extended-range tunings. Always free."; wrap: word-wrap; }
-                    LineEdit { placeholder-text: "Search guitar, bass, Drop D…"; text <=> root.search; edited => { root.search-presets(self.text); } }
-                    HorizontalLayout { Action { text: "Favorite current"; clicked => { root.favorite(); } } Action { text: "Delete custom"; clicked => { root.delete-custom(); } } }
-                    Action { text: root.custom-editor-open ? "Close custom editor" : "Create a custom tuning"; clicked => { root.custom-editor-open = !root.custom-editor-open; } }
-                    if root.custom-editor-open: Rectangle {
-                        min-height: 210px; background: #141d18; border-radius: 12px;
-                        VerticalLayout { padding: 12px; spacing: 10px;
-                            Heading { text: "Custom tuning"; font-size: 20px; }
-                            LineEdit { placeholder-text: "Name, e.g. My Drop C"; text <=> root.custom-name; }
-                            LineEdit { placeholder-text: "C2 G2 C3 F3 A3 D4"; text <=> root.custom-notes; }
-                            Label { text: "Enter notes in string order, with octaves. Use # or b for accidentals."; wrap: word-wrap; }
-                            Action { text: "Save custom tuning"; primary: true; clicked => { root.save-custom(root.custom-name, root.custom-notes); } }
+                content-height: max(self.visible-height, library-content.preferred-height);
+                scrolled => { root.gesture-scrolled = true; if !content.swiping { content.cancel(); } }
+                GestureTouchArea { width: library-scroll.visible-width; height: library-scroll.content-height; }
+                EditDismissArea {
+                    enabled: root.page == 1 && root.editing-focused;
+                    width: library-scroll.visible-width;
+                    height: max(library-scroll.visible-height, library-content.height);
+                    dismiss => { root.dismiss-editing(); }
+                }
+                library-content := VerticalLayout { x: 0px; y: 0px; spacing: 16px; width: parent.width; height: self.preferred-height;
+                    VerticalLayout { spacing: 7px;
+                        SectionLabel { text: "TUNINGS"; }
+                        Heading { text: "Tuning library"; wrap: word-wrap; }
+                        Label { text: "A tuning for every instrument. Save your own, too."; wrap: word-wrap; }
+                    }
+                    Entry { active: root.page == 1; focus-status(focused) => { root.editing-focused = focused; } placeholder-text: "Search guitar, bass, Drop D…"; text <=> root.search; edited => { root.search-presets(self.text); } }
+                    HorizontalLayout { spacing: 10px;
+                        Action { text: "☆  Favorite current"; clicked => { root.favorite(); } }
+                        Action { text: root.custom-editor-open ? "Close editor" : "+  Custom tuning"; clicked => { root.custom-editor-open = !root.custom-editor-open; } }
+                    }
+                    if root.custom-editor-open: VerticalLayout { spacing: 10px;
+                        Rule { }
+                        Text { text: "Your custom tuning"; color: #edf4ec; font-size: 18px; font-weight: 600; }
+                        Entry { active: root.page == 1; focus-status(focused) => { root.editing-focused = focused; } placeholder-text: "Name, e.g. My Drop C"; text <=> root.custom-name; }
+                        Entry { active: root.page == 1; focus-status(focused) => { root.editing-focused = focused; } placeholder-text: "C2 G2 C3 F3 A3 D4"; text <=> root.custom-notes; }
+                        Label { text: "Notes in physical string order, with octaves. Use # or b for accidentals."; wrap: word-wrap; }
+                        HorizontalLayout { spacing: 10px;
+                            Action { text: "Save tuning"; primary: true; clicked => { root.save-custom(root.custom-name, root.custom-notes); } }
+                            Action { text: "Delete current"; clicked => { root.delete-custom(); } }
                         }
+                        Rule { }
                     }
                     for preset in root.library: Rectangle {
-                        min-height: 66px; background: #16211b; border-radius: 12px;
-                        VerticalLayout { padding: 12px; spacing: 5px;
-                            Text { text: preset.title; color: #e6eee7; font-weight: 600; wrap: word-wrap; }
-                            Label { text: preset.subtitle; wrap: word-wrap; }
+                        min-height: 74px;
+                        VerticalLayout { padding-top: 12px; padding-bottom: 12px; padding-right: 24px; spacing: 6px;
+                            Text { text: preset.title; color: #e6eee2; font-weight: 600; font-size: 14px; wrap: word-wrap; }
+                            Label { text: preset.subtitle; wrap: word-wrap; font-size: 11px; }
                         }
-                        TouchArea { clicked => { root.select-preset(preset.index); root.navigate(0); } }
+                        Text { text: "›"; x: parent.width - 16px; width: 16px; height: parent.height; color: #8ba680; font-size: 25px; vertical-alignment: center; horizontal-alignment: right; }
+                        Rectangle { y: parent.height - 1px; height: 1px; width: parent.width; background: #223527; }
+                        accessible-role: button; accessible-label: "Use " + preset.title;
+                        accessible-action-default => { root.select-preset(preset.index); root.navigate(0); }
+                        GestureTouchArea { accepted-tap => { root.select-preset(preset.index); root.navigate(0); } }
                     }
                 }
             }
-            if root.page == 2: ScrollView {
-                VerticalLayout { spacing: 16px;
-                    Heading { text: "Instrument setup"; }
-                    Label { text: "Capture reliable notes on the Tuner screen before using these tools."; wrap: word-wrap; }
-                    Text { text: "Intonation assistant"; color: #e6eee7; font-size: 18px; font-weight: 600; }
-                    Text { text: root.intonation-result; color: #b8c9bd; wrap: word-wrap; }
-                    Label { text: "Use the same string, normal playing pressure and fresh stable readings. Make small adjustments; retune and recheck."; wrap: word-wrap; }
-                    Text { text: "Tuning stability"; color: #e6eee7; font-size: 18px; font-weight: 600; }
-                    Text { text: root.stability-result; color: #b8c9bd; wrap: word-wrap; }
-                    Text { text: "String tension"; color: #e6eee7; font-size: 18px; font-weight: 600; }
-                    Label { text: "Scale length (inches)"; }
-                    LineEdit { text <=> root.scale-input; }
-                    Label { text: "Target frequency (Hz)"; }
-                    LineEdit { text <=> root.tension-frequency-input; }
-                    Label { text: "Manufacturer unit weight (kg/m)"; }
-                    LineEdit { text <=> root.weight-input; placeholder-text: "e.g. 0.0004"; }
+            tools-scroll := ScrollView {
+                x: (2 - root.page) * parent.width + root.page-drag; y: 0px; width: parent.width; height: parent.height;
+                visible: self.x < parent.width && self.x + self.width > 0px;
+                animate x { duration: content.swiping ? 0ms : 260ms; easing: ease-in-out; }
+                opacity: root.page == 2 ? 1 : 0.86;
+                animate opacity { duration: 260ms; }
+                enabled: root.page == 2;
+                vertical-scrollbar-policy: always-off; horizontal-scrollbar-policy: always-off;
+                content-width: self.width;
+                content-height: max(self.visible-height, tools-content.preferred-height);
+                scrolled => { root.gesture-scrolled = true; if !content.swiping { content.cancel(); } }
+                GestureTouchArea { width: tools-scroll.visible-width; height: tools-scroll.content-height; }
+                EditDismissArea {
+                    enabled: root.page == 2 && root.editing-focused;
+                    width: tools-scroll.visible-width;
+                    height: max(tools-scroll.visible-height, tools-content.height);
+                    dismiss => { root.dismiss-editing(); }
+                }
+                tools-content := VerticalLayout { x: 0px; y: 0px; width: parent.width; height: self.preferred-height; spacing: 18px;
+                    VerticalLayout { spacing: 7px;
+                        SectionLabel { text: "THE WORKBENCH"; }
+                        Heading { text: "Instrument setup"; wrap: word-wrap; }
+                        Label { text: "Capture stable readings in the Tuner's setup section, then make informed adjustments here."; wrap: word-wrap; }
+                    }
+                    Rule { }
+                    SectionLabel { text: "INTONATION"; color: #b1f77a; }
+                    Text { text: root.intonation-result; color: #d0dfc9; wrap: word-wrap; font-size: 14px; }
+                    Label { text: "Use normal playing pressure. Adjust a little, retune and recheck."; wrap: word-wrap; }
+                    Rule { }
+                    SectionLabel { text: "TUNING STABILITY"; color: #b1f77a; }
+                    Text { text: root.stability-result; color: #d0dfc9; wrap: word-wrap; }
+                    Rule { }
+                    SectionLabel { text: "STRING TENSION"; color: #b1f77a; }
+                    HorizontalLayout { spacing: 12px;
+                        VerticalLayout { spacing: 6px; Label { text: "Scale length · inches"; } Entry { active: root.page == 2; focus-status(focused) => { root.editing-focused = focused; } text <=> root.scale-input; } }
+                        VerticalLayout { spacing: 6px; Label { text: "Frequency · Hz"; } Entry { active: root.page == 2; focus-status(focused) => { root.editing-focused = focused; } text <=> root.tension-frequency-input; } }
+                    }
+                    VerticalLayout { spacing: 6px; Label { text: "Manufacturer unit weight · kg/m"; } Entry { active: root.page == 2; focus-status(focused) => { root.editing-focused = focused; } text <=> root.weight-input; placeholder-text: "e.g. 0.0004"; } }
                     Action { text: "Calculate tension"; clicked => { root.calculate-tension(root.scale-input, root.tension-frequency-input, root.weight-input); } }
                     Text { text: root.tension-result; color: #b1f77a; wrap: word-wrap; }
-                    Text { text: "Instrument profiles"; color: #e6eee7; font-size: 18px; font-weight: 600; }
-                    LineEdit { text <=> root.profile-name; placeholder-text: "Instrument name"; }
-                    LineEdit { text <=> root.profile-gauges; placeholder-text: "Gauges in target order · .046 .036 .026 .017 .013 .010"; }
-                    LineEdit { text <=> root.profile-notes; placeholder-text: "Setup notes"; }
-                    Label { text: "Uses the scale length above, current tuning and A4 reference."; wrap: word-wrap; }
-                    HorizontalLayout {
-                        Action { text: "Save profile"; clicked => { root.save-profile(root.profile-name); } }
+                    Rule { }
+                    SectionLabel { text: "INSTRUMENT PROFILES"; color: #b1f77a; }
+                    Entry { active: root.page == 2; focus-status(focused) => { root.editing-focused = focused; } text <=> root.profile-name; placeholder-text: "Instrument name"; }
+                    Entry { active: root.page == 2; focus-status(focused) => { root.editing-focused = focused; } text <=> root.profile-gauges; placeholder-text: "Gauges · .046 .036 .026 .017 .013 .010"; }
+                    Entry { active: root.page == 2; focus-status(focused) => { root.editing-focused = focused; } text <=> root.profile-notes; placeholder-text: "Setup notes"; }
+                    Label { text: "Saved with the scale length above, current tuning and A4 reference."; wrap: word-wrap; }
+                    HorizontalLayout { spacing: 10px;
+                        Action { text: "Save profile"; primary: true; clicked => { root.save-profile(root.profile-name); } }
                         Action { text: "New profile"; clicked => { root.new-profile(); } }
                     }
-                    Text { text: root.profile-summary; color: #b8c9bd; wrap: word-wrap; }
-                    for profile in root.profile-rows: Rectangle {
-                        min-height: 116px; background: #16211b; border-radius: 12px;
-                        VerticalLayout { padding: 12px; spacing: 8px;
-                            Text { text: profile.title; color: #e6eee7; font-weight: 600; }
-                            Label { text: profile.details; wrap: word-wrap; }
-                            HorizontalLayout { Action { text: "Load / edit"; clicked => { root.load-profile(profile.index); } } Action { text: "Delete"; clicked => { root.delete-profile(profile.index); } } }
-                        }
+                    Text { text: root.profile-summary; color: #adc2a5; wrap: word-wrap; }
+                    for profile in root.profile-rows: VerticalLayout { spacing: 10px;
+                        Rule { }
+                        Text { text: profile.title; color: #edf4ec; font-weight: 600; wrap: word-wrap; }
+                        Label { text: profile.details; wrap: word-wrap; }
+                        HorizontalLayout { spacing: 10px; Action { text: "Load / edit"; clicked => { root.load-profile(profile.index); } } Action { text: "Delete"; clicked => { root.delete-profile(profile.index); } } }
                     }
                 }
             }
-            if root.page == 3: ScrollView {
-                VerticalLayout { spacing: 16px;
-                    Heading { text: "Make it yours"; }
-                    Label { text: "Reference pitch · A4 frequency in Hz"; }
-                    LineEdit { text <=> root.reference-input; placeholder-text: "440"; }
-                    Label { text: "In-tune tolerance · cents"; }
-                    LineEdit { text <=> root.tolerance-input; placeholder-text: "3"; }
-                    CheckBox { text: "Prefer flat note names (Bb, Eb)"; checked <=> root.prefer-flats; }
-                    CheckBox { text: "Guided tuning · advance after a stable note"; checked <=> root.auto-advance; }
-                    CheckBox { text: "Show strobe movement"; checked <=> root.strobe; }
-                    Action { text: "Save settings"; primary: true; clicked => { root.save-settings(root.reference-input, root.tolerance-input, root.prefer-flats, root.auto-advance); } }
-                    Rectangle { min-height: 170px; background: #141d18; border-radius: 12px;
-                        VerticalLayout { padding: 16px; spacing: 10px;
-                            Text { text: "Tune anything."; color: #b1f77a; font-size: 22px; font-weight: 700; }
-                            Text { text: "All tuning is free. Advanced setup is Pro."; color: #e6eee7; wrap: word-wrap; }
-                            Label { text: "This development build includes setup tools for validation. No billing, ads, accounts or cloud audio processing."; wrap: word-wrap; }
-                            Label { text: "Noctave Tuner · 0.1.0"; }
-                        }
-                    }
+            settings-scroll := ScrollView {
+                x: (3 - root.page) * parent.width + root.page-drag; y: 0px; width: parent.width; height: parent.height;
+                visible: self.x < parent.width && self.x + self.width > 0px;
+                animate x { duration: content.swiping ? 0ms : 260ms; easing: ease-in-out; }
+                opacity: root.page == 3 ? 1 : 0.86;
+                animate opacity { duration: 260ms; }
+                enabled: root.page == 3;
+                vertical-scrollbar-policy: always-off; horizontal-scrollbar-policy: always-off;
+                content-width: self.width;
+                content-height: max(self.visible-height, settings-content.preferred-height);
+                scrolled => { root.gesture-scrolled = true; if !content.swiping { content.cancel(); } }
+                GestureTouchArea { width: settings-scroll.visible-width; height: settings-scroll.content-height; }
+                EditDismissArea {
+                    enabled: root.page == 3 && root.editing-focused;
+                    width: settings-scroll.visible-width;
+                    height: max(settings-scroll.visible-height, settings-content.height);
+                    dismiss => { root.dismiss-editing(); }
+                }
+                settings-content := VerticalLayout { x: 0px; y: 0px; width: parent.width; height: self.preferred-height; spacing: 18px;
+                    VerticalLayout { spacing: 7px; SectionLabel { text: "PREFERENCES"; } Heading { text: "Settings"; wrap: word-wrap; } Label { text: "Calibrate your reference and tuning tolerance."; wrap: word-wrap; } }
+                    Rule { }
+                    VerticalLayout { spacing: 7px; Text { text: "Reference pitch"; color: #edf4ec; font-weight: 600; } Label { text: "A4 frequency · Hz"; } Entry { active: root.page == 3; focus-status(focused) => { root.editing-focused = focused; } text <=> root.reference-input; placeholder-text: "440"; } }
+                    VerticalLayout { spacing: 7px; Text { text: "In-tune tolerance"; color: #edf4ec; font-weight: 600; } Label { text: "Allowed distance from target · cents"; } Entry { active: root.page == 3; focus-status(focused) => { root.editing-focused = focused; } text <=> root.tolerance-input; placeholder-text: "3"; } }
+                    Rule { }
+                    CheckBox { enabled: root.page == 3; text: "Use flat names · Bb, Eb"; checked <=> root.prefer-flats; }
+                    CheckBox { enabled: root.page == 3; text: "Guided tuning · advance after a stable note"; checked <=> root.auto-advance; }
+                    CheckBox { enabled: root.page == 3; text: "Show strobe movement"; checked <=> root.strobe; }
+                    Action { text: "Save preferences"; primary: true; clicked => { root.dismiss-editing(); root.save-settings(root.reference-input, root.tolerance-input, root.prefer-flats, root.auto-advance); } }
+                    Rule { }
+                    Text { text: "noctave"; color: #b1f77a; font-size: 24px; font-weight: 600; letter-spacing: -0.5px; }
+                    Label { text: "Audio is processed on your device. Tuning is always free."; wrap: word-wrap; }
+                    Label { text: "Development build · setup tools included for testing. Billing, ads and accounts are not enabled."; wrap: word-wrap; }
+                    SectionLabel { text: "NOCTAVE TUNER / 0.1.0"; font-size: 9px; }
+                }
+            }
+            }
+        }
+        }
+        if root.page == 0: HorizontalLayout { spacing: 10px;
+            Action { text: root.listening ? "Pause listening" : "Start tuning"; primary: true; clicked => { root.toggle-listening(); } }
+            Action { text: "Reset"; width: 72px; horizontal-stretch: 0; clicked => { root.reset-session(); } }
+        }
+        Rectangle { height: 65px;
+            Rectangle { x: 0px; y: 0px; width: parent.width; height: 1px; background: #24372b; }
+            HorizontalLayout { padding-top: 10px; spacing: 6px;
+                for item[index] in ["Tuner", "Library", "Tools", "Settings"]: Rectangle {
+                    Rectangle { width: 4px; height: 4px; border-radius: 2px; background: root.page == index ? #b1f77a : transparent; x: (parent.width - self.width) / 2; y: -10px; }
+                    Image { source: index == 0 ? @image-url("assets/nav-tuner.svg") : index == 1 ? @image-url("assets/nav-library.svg") : index == 2 ? @image-url("assets/nav-tools.svg") : @image-url("assets/nav-settings.svg"); width: 22px; height: 22px; x: (parent.width - self.width) / 2; y: 3px; opacity: root.page == index ? 1 : 0.4; }
+                    Text { text: item; color: root.page == index ? #b1f77a : #82967d; height: 19px; y: 29px; width: parent.width; horizontal-alignment: center; vertical-alignment: center; font-weight: root.page == index ? 600 : 400; font-size: 10px; }
+                    accessible-role: button; accessible-label: root.page == index ? item + ", current tab" : "Open " + item;
+                    accessible-action-default => { root.navigate(index); }
+                    TouchArea { clicked => { root.navigate(index); } }
                 }
             }
         }
-        Rectangle { height: 60px; border-radius: 16px; background: #17221b;
-            HorizontalLayout { padding: 6px; spacing: 4px;
-                for item[index] in ["Tuner", "Library", "Tools", "Settings"]: Rectangle {
-                    border-radius: 10px; background: root.page == index ? #2b4029 : transparent;
-                    Text { text: item; color: root.page == index ? #b1f77a : #8c9c94; horizontal-alignment: center; vertical-alignment: center; font-weight: root.page == index ? 700 : 400; font-size: 12px; }
-                    TouchArea { clicked => { root.navigate(index); } }
+    }
+
+    Rectangle {
+        x: 0px; y: 0px; width: parent.width; height: parent.height;
+        visible: root.drawer-open || drawer-overlay.opacity > 0 || drawer-panel.x + drawer-panel.width > 0px;
+        drawer-overlay := Rectangle { x: 0px; y: 0px; width: parent.width; height: parent.height; background: #000000a8;
+            opacity: root.drawer-open ? 1 : 0;
+            animate opacity { duration: 200ms; easing: ease-in-out; }
+            TouchArea { enabled: root.drawer-open; clicked => { root.drawer-open = false; } }
+        }
+        drawer-panel := Rectangle { x: root.drawer-open ? 0px : -self.width; y: 0px; width: min(310px, parent.width - 42px); height: parent.height; background: #111c15; border-width: 1px; border-color: #334a35;
+            animate x { duration: 240ms; easing: ease-in-out; }
+            TouchArea { enabled: root.drawer-open; }
+            VerticalLayout { padding-left: 22px; padding-right: 22px; padding-top: root.safe-top * 1px + 18px; padding-bottom: root.safe-bottom * 1px + 18px; spacing: 18px;
+                HorizontalLayout {
+                    Text { text: "Your instruments"; color: #edf4ec; font-size: 21px; font-weight: 600; vertical-alignment: center; }
+                    Rectangle { width: 32px; height: 40px; horizontal-stretch: 0;
+                        Text { text: "×"; color: #b1f77a; font-size: 26px; horizontal-alignment: right; vertical-alignment: center; height: parent.height; width: parent.width; }
+                        accessible-role: button; accessible-label: "Close instrument selector";
+                        accessible-enabled: root.drawer-open;
+                        accessible-action-default => { if root.drawer-open { root.drawer-open = false; } }
+                        TouchArea { enabled: root.drawer-open; clicked => { root.drawer-open = false; } }
+                    }
                 }
+                Label { text: "Choose an instrument and tuning."; wrap: word-wrap; }
+                Entry { active: root.drawer-open; focus-status(focused) => { root.editing-focused = focused; } placeholder-text: "Search instruments or tunings"; text <=> root.search; edited => { root.search-presets(self.text); } }
+                Action { enabled: root.drawer-open; text: "Chromatic · any note"; clicked => { root.select-preset(0); root.navigate(0); root.drawer-open = false; } }
+                ScrollView {
+                    enabled: root.drawer-open;
+                    content-width: self.width;
+                    VerticalLayout { width: parent.width; spacing: 0px;
+                        for preset in root.library: Rectangle {
+                            min-height: 76px; background: preset.index == root.selected-preset ? #20371f : transparent;
+                            VerticalLayout { padding: 10px; spacing: 5px;
+                                Text { text: preset.title; color: preset.index == root.selected-preset ? #b1f77a : #e3ecdf; font-size: 13px; font-weight: 600; wrap: word-wrap; }
+                                Label { text: preset.subtitle; font-size: 10px; wrap: word-wrap; }
+                            }
+                            Rectangle { width: parent.width; y: parent.height - 1px; height: 1px; background: #253d2b; }
+                            accessible-role: button; accessible-label: "Use " + preset.title;
+                            accessible-enabled: root.drawer-open;
+                            accessible-action-default => { if root.drawer-open { root.select-preset(preset.index); root.navigate(0); root.drawer-open = false; } }
+                            TouchArea { enabled: root.drawer-open; clicked => { root.select-preset(preset.index); root.navigate(0); root.drawer-open = false; } }
+                        }
+                    }
+                }
+                Action { enabled: root.drawer-open; text: "Manage library & custom tunings"; clicked => { root.navigate(1); root.drawer-open = false; } }
             }
         }
     }

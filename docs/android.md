@@ -14,7 +14,7 @@ use still require a real phone.
 The initial Android package was built locally on 2026-10-03 with these tools.
 Its APK v2/v3 signatures, ARM64 architecture, NativeActivity startup exports,
 microphone-only permission list and 16 KiB native-library load alignment were
-verified. The development APK is about 61 MiB after stripping packaged debug
+verified. The development APK is about 63 MiB after stripping packaged debug
 symbols; it is not a measurement of an optimized release package. On 2026-10-04,
 an updated APK was installed over USB and opened successfully on an iQOO Z10R 5G
 (I2505) running Android 16. Microphone permission and capture startup were also
@@ -24,7 +24,7 @@ and battery testing have not been completed.
 ## Tes langsung di HP
 
 APK siap tes tersedia di `artifacts/noctave-tuner-0.1.0-arm64-debug.apk`
-(sekitar 61 MiB). File ini hasil build lokal dan tidak disimpan di Git.
+(sekitar 63 MiB). File ini hasil build lokal dan tidak disimpan di Git.
 HP harus menjalankan **Android 8.0 atau lebih baru**, mendukung aplikasi
 **ARM64**, dan memiliki mikrofon. Build ini memakai sertifikat debug untuk
 pengujian; izin dan mulai capture mikrofon sudah diperiksa pada iQOO Z10R 5G,
@@ -34,8 +34,9 @@ tetapi akurasi nada instrumen nyata belum divalidasi.
 2. Buka APK lewat pengelola file. Jika Android memintanya, izinkan aplikasi
    pengelola file tersebut memasang aplikasi dari sumber ini, lalu instal
    **Noctave Tuner**. Izin pemasangan itu dapat dimatikan kembali sesudahnya.
-3. Buka aplikasi. Di **Library**, pilih gitar 6 senar dengan preset
-   **E Standard**. Di **Settings**, pastikan referensi **A4 = 440 Hz**.
+3. Buka tombol menu di samping logo **noctave**. Untuk gitar klasik nilon,
+   cari **nylon** di sidebar dan pilih **Classical / nylon guitar · E Standard**.
+   Di **Settings**, pastikan referensi **A4 = 440 Hz**.
 4. Kembali ke **Tuner**, ketuk **Start tuning**, lalu izinkan akses mikrofon.
    Setelah memberi izin, ketuk **Start tuning** sekali lagi untuk mulai
    mendengarkan. Jika izin ditolak, aktifkan izin mikrofon lewat pengaturan
@@ -44,7 +45,17 @@ tetapi akurasi nada instrumen nyata belum divalidasi.
    senar mendekati nada yang benar, harapkan **E2**, sekitar **82,41 Hz**.
    Cents negatif berarti terlalu rendah; positif berarti terlalu tinggi.
    Putar peg perlahan dan tunggu pembacaan stabil sebelum menyesuaikan lagi.
-6. Ketuk **Pause microphone**. Jika HP menampilkan indikator mikrofon,
+6. Untuk mengunci senar 3, ketuk tombol bulat bernomor **3** dengan nada **G3**
+   di samping gambar kepala gitar. Garis senar dan peg yang dipilih ikut menyala.
+   Target tetap G3 saat suara melemah atau dianggap in tune. Ketuk **AUTO**
+   untuk melepas kunci; mengganti preset juga melepas kunci.
+7. Geser halaman ke kiri/kanan untuk berpindah menu dengan animasi, atau ketuk
+   ikon navigasi. Sidebar juga bergerak saat dibuka dan ditutup. Scroll vertikal
+   tetap digunakan untuk konten panjang; indikatornya disembunyikan pada Tuner,
+   Tools, dan Settings. Swipe halaman dinonaktifkan saat mengetik atau saat
+   sidebar terbuka. Periksa bahwa logo dan navigasi aplikasi tidak bertabrakan
+   dengan status bar dan tombol navigasi Android.
+8. Ketuk **Pause listening**. Jika HP menampilkan indikator mikrofon,
    periksa bahwa indikator itu berhenti. Ulangi dengan membuka aplikasi lain;
    saat kembali ke tuner, ketuk **Start tuning** untuk melanjutkan.
 

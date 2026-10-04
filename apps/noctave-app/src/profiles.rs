@@ -400,6 +400,7 @@ mod tests {
             data,
             store: None,
             selected,
+            locked_target: None,
             revision: 1,
             commands,
             open: None,

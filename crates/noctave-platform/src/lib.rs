@@ -1,4 +1,4 @@
-//! Minimal platform boundary: permission and application-private paths only.
+//! Platform boundary for permissions, private storage and system navigation.
 use std::path::PathBuf;
 
 #[derive(Debug, thiserror::Error)]
@@ -40,6 +40,14 @@ pub fn take_async_error() -> Option<String> {
     None
 }
 
+/// Latest bottom navigation inset in logical pixels, if the platform supplies
+/// one. Android refreshes it on the Java UI thread without blocking the caller;
+/// poll again after initial layout and when navigation/lifecycle state changes.
+#[cfg(not(target_os = "android"))]
+pub fn navigation_bar_inset_logical() -> Result<Option<f32>, PlatformError> {
+    Ok(None)
+}
+
 #[cfg(target_os = "android")]
 mod android {
     use super::*;
@@ -51,6 +59,17 @@ mod android {
 
     static APP: Mutex<Option<android_activity::AndroidApp>> = Mutex::new(None);
     static ASYNC_ERROR: Mutex<Option<String>> = Mutex::new(None);
+    static NAVIGATION_INSET: Mutex<NavigationInsetCache> = Mutex::new(NavigationInsetCache {
+        value: None,
+        error: None,
+        pending: false,
+    });
+
+    struct NavigationInsetCache {
+        value: Option<f32>,
+        error: Option<PlatformError>,
+        pending: bool,
+    }
 
     pub fn initialize(app: android_activity::AndroidApp) {
         if let Ok(mut current) = APP.lock() {
@@ -59,6 +78,125 @@ mod android {
     }
     pub fn take_async_error() -> Option<String> {
         ASYNC_ERROR.lock().ok().and_then(|mut error| error.take())
+    }
+
+    /// Return the latest bottom navigation inset in logical pixels and enqueue
+    /// a refresh. Until the decor view has insets, this returns `Ok(None)`.
+    /// A Slint timer can poll this without blocking either native or Java UI.
+    pub fn navigation_bar_inset_logical() -> Result<Option<f32>, PlatformError> {
+        let app = APP
+            .lock()
+            .ok()
+            .and_then(|app| app.clone())
+            .ok_or(PlatformError::NotInitialized)?;
+        let (cached, refresh) = {
+            let mut cache = NAVIGATION_INSET
+                .lock()
+                .map_err(|_| PlatformError::NotInitialized)?;
+            let cached = cache.error.take().map_or(Ok(cache.value), Err);
+            let refresh = !cache.pending;
+            cache.pending = true;
+            (cached, refresh)
+        };
+        if refresh {
+            // Android View objects are owned by the Java main thread, including
+            // reads. JNI locals stay inside its callback and local reference
+            // frame; only the resulting number crosses the thread boundary.
+            app.run_on_java_main_thread(Box::new(|| {
+                let result = navigation_inset_on_java_thread();
+                if let Ok(mut cache) = NAVIGATION_INSET.lock() {
+                    match result {
+                        Ok(value) => {
+                            cache.value = value;
+                            cache.error = None;
+                        }
+                        Err(error) => cache.error = Some(error),
+                    }
+                    cache.pending = false;
+                }
+            }));
+        }
+        cached
+    }
+
+    fn navigation_inset_on_java_thread() -> Result<Option<f32>, PlatformError> {
+        with_activity(|env, activity| {
+            let result = env.with_local_frame(24, |env| -> Result<_, PlatformError> {
+                let window = env
+                    .call_method(activity, "getWindow", "()Landroid/view/Window;", &[])?
+                    .l()?;
+                if window.is_null() {
+                    return Ok(None);
+                }
+                let decor = env
+                    .call_method(&window, "getDecorView", "()Landroid/view/View;", &[])?
+                    .l()?;
+                if decor.is_null() {
+                    return Ok(None);
+                }
+                let insets = env
+                    .call_method(
+                        &decor,
+                        "getRootWindowInsets",
+                        "()Landroid/view/WindowInsets;",
+                        &[],
+                    )?
+                    .l()?;
+                if insets.is_null() {
+                    return Ok(None);
+                }
+                let api_level = env
+                    .get_static_field("android/os/Build$VERSION", "SDK_INT", "I")?
+                    .i()?;
+                let bottom = if api_level >= 30 {
+                    let mask = env
+                        .call_static_method(
+                            "android/view/WindowInsets$Type",
+                            "navigationBars",
+                            "()I",
+                            &[],
+                        )?
+                        .i()?;
+                    let navigation = env
+                        .call_method(
+                            &insets,
+                            "getInsets",
+                            "(I)Landroid/graphics/Insets;",
+                            &[JValue::Int(mask)],
+                        )?
+                        .l()?;
+                    env.get_field(&navigation, "bottom", "I")?.i()?
+                } else {
+                    env.call_method(&insets, "getSystemWindowInsetBottom", "()I", &[])?
+                        .i()?
+                };
+                let resources = env
+                    .call_method(
+                        activity,
+                        "getResources",
+                        "()Landroid/content/res/Resources;",
+                        &[],
+                    )?
+                    .l()?;
+                let metrics = env
+                    .call_method(
+                        &resources,
+                        "getDisplayMetrics",
+                        "()Landroid/util/DisplayMetrics;",
+                        &[],
+                    )?
+                    .l()?;
+                let density = env.get_field(&metrics, "density", "F")?.f()?;
+                Ok((density.is_finite() && density > 0.0 && bottom >= 0)
+                    .then_some(bottom as f32 / density))
+            });
+            // A failed optional UI query must not leave a pending Java exception
+            // that could disrupt later platform callbacks on the same thread.
+            if result.is_err() && env.exception_check()? {
+                env.exception_clear()?;
+            }
+            result
+        })
     }
 
     // android-activity owns the VM and activity throughout android_main. The
@@ -95,10 +233,10 @@ mod android {
             .and_then(|app| app.clone())
             .ok_or(PlatformError::NotInitialized)?;
         app.run_on_java_main_thread(Box::new(|| {
-            if let Err(error) = request_on_java_thread() {
-                if let Ok(mut message) = ASYNC_ERROR.lock() {
-                    *message = Some(error.to_string());
-                }
+            if let Err(error) = request_on_java_thread()
+                && let Ok(mut message) = ASYNC_ERROR.lock()
+            {
+                *message = Some(error.to_string());
             }
         }));
         Ok(())

@@ -34,6 +34,7 @@ slint-build = "=1.18.0"
 [dev-dependencies]
 png = "0.18"
 i-slint-backend-testing = "=1.18.0"
+i-slint-core = "=1.18.0"
 
 [package.metadata.android]
 package = "com.noctave.tuner"

@@ -1,3 +1,4 @@
+mod headstock;
 mod profiles;
 mod worker;
 
@@ -12,7 +13,7 @@ use noctave_storage::{AppData, JsonStore, TuningHistoryEntry};
 use noctave_tuner_core::{
     NoteNaming, ReferencePitch, SessionConfig, StringState, TunerStatus, Tuning,
 };
-use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use std::{
     cell::RefCell,
     rc::Rc,
@@ -26,6 +27,7 @@ use std::{
 use worker::{Command, Config, Snapshot, Worker};
 
 slint::include_modules!();
+pub use headstock::headstock_route;
 
 #[derive(Clone)]
 struct Choice {
@@ -41,6 +43,7 @@ struct AppState {
     store: Option<JsonStore>,
     choices: Vec<Choice>,
     selected: usize,
+    locked_target: Option<usize>,
     revision: u64,
     commands: Sender<Command>,
     open: Option<PitchMeasurement>,
@@ -87,6 +90,7 @@ impl AppState {
         })
     }
     fn configure(&mut self) -> anyhow::Result<()> {
+        self.locked_target = None;
         self.revision += 1;
         self.recorded_complete = false;
         self.open = None;
@@ -94,6 +98,23 @@ impl AppState {
         self.baseline_id = None;
         self.active_profile = None;
         self.commands.send(Command::Configure(self.config()?))?;
+        Ok(())
+    }
+    fn select_target(&mut self, target: Option<usize>) -> anyhow::Result<()> {
+        if let Some(index) = target {
+            anyhow::ensure!(
+                self.choice()
+                    .tuning
+                    .as_ref()
+                    .is_some_and(|tuning| index < tuning.targets.len()),
+                "This string is unavailable in the current tuning."
+            );
+        }
+        let revision = self.revision + 1;
+        self.commands
+            .send(Command::SelectTarget(target, revision))?;
+        self.revision = revision;
+        self.locked_target = target;
         Ok(())
     }
     fn save(&self) -> anyhow::Result<()> {
@@ -145,6 +166,30 @@ fn timestamp() -> u64 {
 
 fn refresh_library(ui: &MainWindow, state: &AppState) {
     ui.set_paired_strings(state.choice().kind.uses_courses());
+    ui.set_guitar_mode(matches!(
+        state.choice().kind,
+        InstrumentKind::ElectricGuitar6
+            | InstrumentKind::ElectricGuitar7
+            | InstrumentKind::ElectricGuitar8
+            | InstrumentKind::ElectricGuitar9
+            | InstrumentKind::AcousticGuitar
+            | InstrumentKind::ClassicalGuitar
+            | InstrumentKind::Guitar12
+    ));
+    ui.set_bass_mode(matches!(
+        state.choice().kind,
+        InstrumentKind::Bass4 | InstrumentKind::Bass5 | InstrumentKind::Bass6
+    ));
+    ui.set_instrument_visual(state.choice().kind.id().into());
+    ui.set_instrument_title(state.choice().kind.name().into());
+    ui.set_tuning_title(
+        state
+            .choice()
+            .tuning
+            .as_ref()
+            .map_or("Chromatic", |tuning| tuning.name.as_str())
+            .into(),
+    );
     ui.set_preset_names(strings_model(
         state
             .choices
@@ -193,6 +238,7 @@ fn refresh_library(ui: &MainWindow, state: &AppState) {
 }
 
 fn render(ui: &MainWindow, state: &AppState, snapshot: &Snapshot) {
+    ui.set_locked_target(state.locked_target.map_or(-1, |index| index as i32));
     let naming = if state.data.settings.prefer_flats {
         NoteNaming::Flats
     } else {
@@ -243,8 +289,14 @@ fn render(ui: &MainWindow, state: &AppState, snapshot: &Snapshot) {
                     .get(index)
                     .copied()
                     .unwrap_or(StringState::Untouched);
-                let active = reading.is_some_and(|r| r.target_index == Some(index));
+                let active = state.locked_target == Some(index)
+                    || reading.is_some_and(|r| r.target_index == Some(index));
                 TargetRow {
+                    note: target
+                        .note()
+                        .map_or("?".into(), |note| note.name(naming))
+                        .into(),
+                    number: target.label.clone().into(),
                     label: format!(
                         "{} · {}",
                         target.label,
@@ -266,6 +318,7 @@ fn render(ui: &MainWindow, state: &AppState, snapshot: &Snapshot) {
                     .into(),
                     active,
                     tuned: string_state == StringState::Tuned,
+                    route: headstock_route(state.choice().kind, index),
                 }
             })
             .collect::<Vec<_>>()
@@ -276,7 +329,20 @@ fn render(ui: &MainWindow, state: &AppState, snapshot: &Snapshot) {
     } else {
         format!("{} / {} strings tuned", tuned, rows.len()).into()
     });
-    ui.set_targets(Rc::new(VecModel::from(rows)).into());
+    // Keep the repeated string controls alive while microphone snapshots arrive.
+    // Replacing the model during a held touch cancels its eventual tap callback.
+    let current = ui.get_targets();
+    if let Some(existing) = current.as_any().downcast_ref::<VecModel<TargetRow>>()
+        && existing.row_count() == rows.len()
+    {
+        for (index, row) in rows.into_iter().enumerate() {
+            if existing.row_data(index).as_ref() != Some(&row) {
+                existing.set_row_data(index, row);
+            }
+        }
+    } else {
+        ui.set_targets(Rc::new(VecModel::from(rows)).into());
+    }
 }
 
 fn latest_measurement(
@@ -372,6 +438,7 @@ fn run_with_capture_gate(capture_gate: Arc<AtomicBool>) -> anyhow::Result<()> {
         store,
         choices: all,
         selected,
+        locked_target: None,
         revision: 1,
         commands: dummy,
         open: None,
@@ -433,6 +500,27 @@ fn run_with_capture_gate(capture_gate: Arc<AtomicBool>) -> anyhow::Result<()> {
     }
     {
         let weak = ui.as_weak();
+        ui.on_short_vertical_flick(move |delta_y, x, y, page| {
+            let weak = weak.clone();
+            Timer::single_shot(Duration::ZERO, move || {
+                if let Some(ui) = weak.upgrade()
+                    && ui.get_page() == page
+                    && ui.get_can_scroll_gesture()
+                {
+                    ui.window()
+                        .dispatch_event(slint::platform::WindowEvent::PointerScrolled {
+                            position: slint::LogicalPosition::new(x, y),
+                            delta_x: 0.0,
+                            delta_y,
+                        });
+                    ui.window()
+                        .dispatch_event(slint::platform::WindowEvent::PointerExited);
+                }
+            });
+        });
+    }
+    {
+        let weak = ui.as_weak();
         let state = state.clone();
         ui.on_select_preset(move |index| {
             if let Some(ui) = weak.upgrade() {
@@ -457,19 +545,29 @@ fn run_with_capture_gate(capture_gate: Arc<AtomicBool>) -> anyhow::Result<()> {
         });
     }
     {
-        let commands = worker.commands.clone();
+        let weak = ui.as_weak();
         let state = state.clone();
         ui.on_select_target(move |index| {
-            let mut state = state.borrow_mut();
-            state.revision += 1;
-            let _ = commands.send(Command::SelectTarget(
-                if index < 0 {
-                    None
-                } else {
-                    Some(index as usize)
-                },
-                state.revision,
-            ));
+            if let Some(ui) = weak.upgrade() {
+                report(&ui, || {
+                    let mut state = state.borrow_mut();
+                    state.select_target(if index < 0 {
+                        None
+                    } else {
+                        Some(index as usize)
+                    })?;
+                    render(
+                        &ui,
+                        &state,
+                        &Snapshot {
+                            running: ui.get_listening(),
+                            source: ui.get_source().to_string(),
+                            ..Snapshot::default()
+                        },
+                    );
+                    Ok("")
+                });
+            }
         });
     }
     {
@@ -600,10 +698,8 @@ fn run_with_capture_gate(capture_gate: Arc<AtomicBool>) -> anyhow::Result<()> {
                         )
                         .into(),
                     );
-                    state.revision += 1;
-                    state
-                        .commands
-                        .send(Command::SelectTarget(None, state.revision))?;
+                    state.select_target(None)?;
+                    ui.set_locked_target(-1);
                     Ok("Now play the same string at the 12th fret.")
                 });
             }
@@ -760,12 +856,29 @@ fn run_with_capture_gate(capture_gate: Arc<AtomicBool>) -> anyhow::Result<()> {
         let mut generation = u64::MAX;
         let mut strobe = StrobeTracker::default();
         let mut previous = Instant::now();
+        let mut inset_checked = Instant::now() - Duration::from_secs(1);
+        let mut inset_error_reported = false;
         timer.start(TimerMode::Repeated, Duration::from_millis(40), move || {
             let Some(ui) = weak.upgrade() else {
                 return;
             };
             if let Some(error) = noctave_platform::take_async_error() {
                 ui.set_message(error.into());
+            }
+            if inset_checked.elapsed() >= Duration::from_millis(500) {
+                inset_checked = Instant::now();
+                match noctave_platform::navigation_bar_inset_logical() {
+                    Ok(Some(bottom)) => {
+                        ui.set_platform_bottom_inset(bottom);
+                        inset_error_reported = false;
+                    }
+                    Ok(None) => {}
+                    Err(error) if !inset_error_reported => {
+                        tracing::warn!(%error, "Could not read Android navigation inset");
+                        inset_error_reported = true;
+                    }
+                    Err(_) => {}
+                }
             }
             let Ok(snapshot) = shared.try_lock().map(|s| s.clone()) else {
                 return;
@@ -858,12 +971,16 @@ mod tests {
         let ui = MainWindow::new().unwrap();
         let mut data = AppData::default();
         data.settings.reference_hz = 432.0;
+        // This fixture checks calibrated pitch rendering; guided progression
+        // has separate tests and would move on after the third in-tune frame.
+        data.settings.auto_advance = false;
         let (commands, _) = std::sync::mpsc::channel();
         let state = AppState {
             choices: choices(&data),
             data,
             store: None,
             selected: 1,
+            locked_target: None,
             revision: 1,
             commands,
             open: None,
@@ -895,7 +1012,57 @@ mod tests {
         use slint::Model;
         let target = ui.get_targets().row_data(0).unwrap();
         assert!(target.tuned);
+        assert_eq!(target.number, "6");
+        assert_eq!(target.note, "E2");
         assert!(target.frequency.starts_with("80.91"));
+    }
+
+    #[test]
+    fn guitar_third_string_lock_is_visible_without_a_live_pitch() {
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = MainWindow::new().unwrap();
+        let data = AppData::default();
+        let (commands, receiver) = std::sync::mpsc::channel();
+        let mut state = AppState {
+            choices: choices(&data),
+            data,
+            store: None,
+            selected: 1,
+            locked_target: None,
+            revision: 1,
+            commands,
+            open: None,
+            baseline: None,
+            baseline_id: None,
+            recorded_complete: false,
+            active_profile: None,
+        };
+        state.select_target(Some(3)).unwrap();
+        assert!(matches!(
+            receiver.recv().unwrap(),
+            Command::SelectTarget(Some(3), 2)
+        ));
+        refresh_library(&ui, &state);
+        render(&ui, &state, &Snapshot::default());
+        use slint::Model;
+        let target = ui.get_targets().row_data(3).unwrap();
+        assert_eq!(target.number, "3");
+        assert_eq!(target.note, "G3");
+        assert!(target.active);
+        assert_eq!(ui.get_locked_target(), 3);
+        assert!(ui.get_guitar_mode());
+        assert!(!ui.get_has_pitch());
+        assert!(!ui.get_in_tune());
+        assert_eq!(ui.get_frequency(), "— Hz");
+        assert!(state.select_target(Some(6)).is_err());
+        assert_eq!(state.locked_target, Some(3));
+        assert_eq!(state.revision, 2);
+        state.select_target(None).unwrap();
+        render(&ui, &state, &Snapshot::default());
+        assert_eq!(ui.get_locked_target(), -1);
+        state.select_target(Some(3)).unwrap();
+        state.configure().unwrap();
+        assert_eq!(state.locked_target, None);
     }
 
     #[test]

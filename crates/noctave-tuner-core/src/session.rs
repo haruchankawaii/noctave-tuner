@@ -10,6 +10,7 @@ pub struct SessionConfig {
     pub hysteresis_cents: f32,
     /// Require multiple reliable estimates before confirming a string.
     pub tuned_frames: u16,
+    /// Workflow preference. An explicit target lock always takes precedence.
     pub auto_advance: bool,
 }
 
@@ -109,11 +110,11 @@ pub struct TunerSession {
     states: Vec<StringState>,
     active_target: Option<usize>,
     manual_target: Option<usize>,
+    guided_target: Option<usize>,
+    /// Completed unison target whose ring must not count as its partner.
+    awaiting_from: Option<usize>,
     streak: u16,
     chromatic_note: Option<Note>,
-    // Auto-advance waits for the newly selected string rather than reinterpreting
-    // the previous string's still-ringing note as an extremely flat next string.
-    awaiting_new_string: bool,
 }
 
 impl TunerSession {
@@ -126,9 +127,10 @@ impl TunerSession {
             config,
             active_target: None,
             manual_target: None,
+            guided_target: None,
+            awaiting_from: None,
             streak: 0,
             chromatic_note: None,
-            awaiting_new_string: false,
         })
     }
 
@@ -140,9 +142,10 @@ impl TunerSession {
             states: Vec::new(),
             active_target: None,
             manual_target: None,
+            guided_target: None,
+            awaiting_from: None,
             streak: 0,
             chromatic_note: None,
-            awaiting_new_string: false,
         })
     }
 
@@ -162,7 +165,15 @@ impl TunerSession {
         !self.states.is_empty() && self.states.iter().all(|state| *state == StringState::Tuned)
     }
 
-    /// `None` returns to automatic closest-string detection.
+    /// The explicitly locked target, independent of the currently audible pitch.
+    /// Silence, poor confidence, and progress resets preserve this selection.
+    pub const fn locked_target_index(&self) -> Option<usize> {
+        self.manual_target
+    }
+
+    /// `Some(index)` locks all readings to that target until this method is
+    /// called again. Auto-advance never changes an explicit lock. `None`
+    /// releases the lock and returns to automatic closest-string detection.
     pub fn select_target(&mut self, index: Option<usize>) -> Result<()> {
         if let Some(index) = index
             && index >= self.states.len()
@@ -170,27 +181,47 @@ impl TunerSession {
             return Err(TunerError::InvalidTargetIndex(index));
         }
         self.manual_target = index;
+        self.guided_target = None;
+        self.awaiting_from = None;
         self.active_target = index;
         self.streak = 0;
-        self.awaiting_new_string = false;
+        self.chromatic_note = None;
         Ok(())
     }
 
     pub fn reset_progress(&mut self) {
         self.states.fill(StringState::Untouched);
         self.active_target = self.manual_target;
+        self.guided_target = None;
+        self.awaiting_from = None;
         self.chromatic_note = None;
         self.streak = 0;
-        self.awaiting_new_string = false;
+    }
+
+    /// A qualified fresh amplitude onset releases the previous-string guard,
+    /// allowing automatic matching to revisit any string or acquire a ringing
+    /// unison partner. Pitch history resets alone must not call this. Progress
+    /// and an explicit target lock are preserved.
+    pub fn begin_pluck(&mut self) {
+        self.awaiting_from = None;
+        self.streak = 0;
     }
 
     pub fn clear_signal(&mut self, status: TunerStatus) -> SessionReading {
         self.streak = 0;
-        // After silence, automatic detection starts fresh; completed progress remains.
-        self.active_target = self.manual_target;
+        // After silence, automatic detection starts fresh; explicit locks and
+        // unlocked guided progression retain their selected target.
+        self.active_target = self.manual_target.or(self.guided_target);
+        if matches!(status, TunerStatus::NoSignal | TunerStatus::WeakSignal) {
+            self.awaiting_from = None;
+        }
         self.chromatic_note = None;
+        self.empty_reading(status)
+    }
+
+    fn empty_reading(&self, status: TunerStatus) -> SessionReading {
         SessionReading {
-            target_index: self.manual_target,
+            target_index: self.manual_target.or(self.guided_target),
             note: None,
             frequency_hz: None,
             target_frequency_hz: None,
@@ -227,11 +258,36 @@ impl TunerSession {
                 }
             }
             let index = if let Some(manual) = self.manual_target {
-                if self.awaiting_new_string && best_index != manual && best_distance < 100.0 {
-                    return Ok(self.clear_signal(TunerStatus::NoSignal));
-                }
-                self.awaiting_new_string = false;
                 manual
+            } else if let Some(guided) = self.guided_target {
+                let guided_distance = cents_between(
+                    frequency_hz,
+                    tuning.targets[guided].frequency(self.config.reference_pitch)?,
+                )?
+                .abs();
+                if let Some(previous) = self.awaiting_from {
+                    let previous_distance = cents_between(
+                        frequency_hz,
+                        tuning.targets[previous].frequency(self.config.reference_pitch)?,
+                    )?
+                    .abs();
+                    if previous_distance < 100.0 && previous_distance <= guided_distance {
+                        // Keep waiting without interpreting the previous note as
+                        // silence. Identical unison course strings need a muted
+                        // interval/new attack or an explicit manual selection.
+                        self.streak = 0;
+                        return Ok(self.empty_reading(TunerStatus::NoSignal));
+                    }
+                }
+                self.awaiting_from = None;
+                // Progress suggests the next string; it never locks AUTO to
+                // that string. Keep the suggestion only when it is as plausible
+                // as the closest pitch (including indistinguishable unisons).
+                if best_distance + self.config.hysteresis_cents >= guided_distance {
+                    guided
+                } else {
+                    best_index
+                }
             } else if let Some(previous) = self.active_target {
                 let previous_distance = cents_between(
                     frequency_hz,
@@ -316,16 +372,21 @@ impl TunerSession {
         };
         if status == TunerStatus::InTune
             && self.config.auto_advance
-            && self.manual_target.is_some()
-            && let Some(next) = self
+            && self.manual_target.is_none()
+            && let Some(completed) = target_index
+        {
+            self.guided_target = self
                 .states
                 .iter()
-                .position(|state| *state != StringState::Tuned)
-        {
-            self.manual_target = Some(next);
-            self.active_target = Some(next);
-            self.awaiting_new_string = true;
-            self.streak = 0;
+                .position(|state| *state != StringState::Tuned);
+            self.awaiting_from = self.guided_target.and_then(|next| {
+                let tuning = self.tuning.as_ref()?;
+                (tuning.targets[completed].midi_note == tuning.targets[next].midi_note)
+                    .then_some(completed)
+            });
+            // Keep the audible target and its confirmation streak. A different
+            // pitched next string cannot be completed by this sustain; only a
+            // unison partner needs to wait for a new onset or a muted interval.
         }
         Ok(reading)
     }
@@ -431,7 +492,7 @@ mod tests {
     }
 
     #[test]
-    fn auto_advance_does_not_mark_still_ringing_previous_string_as_next() {
+    fn manual_lock_never_advances_even_when_auto_advance_is_enabled() {
         let mut session = session(SessionConfig {
             tuned_frames: 1,
             auto_advance: true,
@@ -442,14 +503,376 @@ mod tests {
             session.observe(82.40689, 1.0).unwrap().status,
             TunerStatus::InTune
         );
+        assert_eq!(session.locked_target_index(), Some(0));
         assert_eq!(
             session.observe(82.40689, 1.0).unwrap().status,
-            TunerStatus::NoSignal
+            TunerStatus::InTune
         );
+        let other_string = session.observe(110.0, 1.0).unwrap();
+        assert_eq!(other_string.target_index, Some(0));
+        assert_eq!(other_string.note.unwrap().to_string(), "E2");
+        assert_eq!(other_string.status, TunerStatus::Sharp);
+        assert_eq!(session.locked_target_index(), Some(0));
+        assert_eq!(session.string_states()[1], StringState::Untouched);
+        assert!(!session.is_complete());
+    }
+
+    #[test]
+    fn third_guitar_string_stays_locked_through_other_notes_and_fade_out() {
+        let targets = [40, 45, 50, 55, 59, 64]
+            .into_iter()
+            .enumerate()
+            .map(|(index, note)| {
+                TuningTarget::new((6 - index).to_string(), note, ReferencePitch::default()).unwrap()
+            })
+            .collect();
+        let tuning = Tuning::new("guitar-6", "E Standard", targets).unwrap();
+        let mut session = TunerSession::new(
+            tuning,
+            SessionConfig {
+                tuned_frames: 1,
+                auto_advance: true,
+                ..SessionConfig::default()
+            },
+        )
+        .unwrap();
+        session.select_target(Some(3)).unwrap();
+        let g3 = Note::from_midi(55)
+            .unwrap()
+            .frequency(ReferencePitch::default());
+        assert_eq!(
+            session.observe(g3, 1.0).unwrap().status,
+            TunerStatus::InTune
+        );
+        for midi in [50, 59, 64, 40, 45, 54, 56] {
+            let frequency = Note::from_midi(midi)
+                .unwrap()
+                .frequency(ReferencePitch::default());
+            let reading = session.observe(frequency, 1.0).unwrap();
+            assert_eq!(reading.target_index, Some(3));
+            assert_eq!(reading.note.unwrap().to_string(), "G3");
+            assert_eq!(reading.target_frequency_hz, Some(g3));
+            assert_eq!(session.locked_target_index(), Some(3));
+        }
+        for status in [
+            TunerStatus::NoSignal,
+            TunerStatus::WeakSignal,
+            TunerStatus::TooNoisy,
+            TunerStatus::Unstable,
+        ] {
+            let reading = session.clear_signal(status);
+            assert_eq!(reading.target_index, Some(3));
+            assert_eq!(reading.note, None);
+            assert_eq!(reading.frequency_hz, None);
+            assert_eq!(session.locked_target_index(), Some(3));
+        }
+        assert_eq!(session.observe(110.0, 0.2).unwrap().target_index, Some(3));
+        assert_eq!(session.locked_target_index(), Some(3));
+        assert_eq!(session.observe(g3, 1.0).unwrap().target_index, Some(3));
+        assert!(
+            session
+                .string_states()
+                .iter()
+                .enumerate()
+                .all(|(index, state)| index == 3 || *state == StringState::Untouched)
+        );
+    }
+
+    #[test]
+    fn progress_reset_keeps_lock_and_selection_changes_restart_confirmation() {
+        let mut session = session(SessionConfig {
+            auto_advance: true,
+            ..SessionConfig::default()
+        });
+        session.select_target(Some(0)).unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                session.observe(82.40689, 1.0).unwrap().status,
+                TunerStatus::Unstable
+            );
+        }
+        session.select_target(Some(1)).unwrap();
+        assert!(session.select_target(Some(2)).is_err());
+        assert_eq!(session.locked_target_index(), Some(1));
+        for _ in 0..2 {
+            assert_eq!(
+                session.observe(110.0, 1.0).unwrap().status,
+                TunerStatus::Unstable
+            );
+        }
         assert_eq!(
             session.observe(110.0, 1.0).unwrap().status,
             TunerStatus::InTune
         );
-        assert!(session.is_complete());
+        session.reset_progress();
+        assert_eq!(session.locked_target_index(), Some(1));
+        assert_eq!(session.string_states(), [StringState::Untouched; 2]);
+        let reading = session.observe(82.40689, 1.0).unwrap();
+        assert_eq!(reading.target_index, Some(1));
+        assert_eq!(reading.status, TunerStatus::Flat);
+        assert_eq!(
+            session.observe(110.0, 1.0).unwrap().status,
+            TunerStatus::Unstable
+        );
+    }
+
+    #[test]
+    fn explicit_unlock_restores_free_automatic_target_detection() {
+        let mut session = session(SessionConfig {
+            tuned_frames: 1,
+            auto_advance: false,
+            ..SessionConfig::default()
+        });
+        session.select_target(Some(1)).unwrap();
+        assert_eq!(
+            session.observe(82.40689, 1.0).unwrap().target_index,
+            Some(1)
+        );
+        session.select_target(None).unwrap();
+        assert_eq!(session.locked_target_index(), None);
+        assert_eq!(
+            session.observe(82.40689, 1.0).unwrap().target_index,
+            Some(0)
+        );
+        assert_eq!(session.observe(110.0, 1.0).unwrap().target_index, Some(1));
+        assert_eq!(session.locked_target_index(), None);
+        session.clear_signal(TunerStatus::NoSignal);
+        assert_eq!(
+            session.observe(82.40689, 1.0).unwrap().target_index,
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn unlocked_guidance_never_assigns_previous_string_ring_to_the_next_string() {
+        let mut session = session(SessionConfig {
+            tuned_frames: 1,
+            auto_advance: true,
+            ..SessionConfig::default()
+        });
+        let first = session.observe(82.40689, 1.0).unwrap();
+        assert_eq!(first.target_index, Some(0));
+        assert_eq!(first.status, TunerStatus::InTune);
+        assert_eq!(session.locked_target_index(), None);
+        for _ in 0..3 {
+            let ringing = session.observe(82.40689, 1.0).unwrap();
+            assert_eq!(ringing.target_index, Some(0));
+            assert_eq!(ringing.status, TunerStatus::InTune);
+            assert_eq!(ringing.frequency_hz, Some(82.40689));
+            assert_eq!(session.string_states()[1], StringState::Untouched);
+        }
+        let next = session.observe(110.0, 1.0).unwrap();
+        assert_eq!(next.target_index, Some(1));
+        assert_eq!(next.status, TunerStatus::InTune);
+        assert!(next.is_complete);
+        assert_eq!(session.locked_target_index(), None);
+    }
+
+    #[test]
+    fn six_string_auto_keeps_clean_low_e_live_after_confirmation() {
+        let reference = ReferencePitch::default();
+        let targets = [40, 45, 50, 55, 59, 64]
+            .into_iter()
+            .enumerate()
+            .map(|(index, midi)| {
+                TuningTarget::new((6 - index).to_string(), midi, reference).unwrap()
+            })
+            .collect();
+        let tuning = Tuning::new("classical", "Nylon E Standard", targets).unwrap();
+        let mut session = TunerSession::new(
+            tuning,
+            SessionConfig {
+                auto_advance: true,
+                ..SessionConfig::default()
+            },
+        )
+        .unwrap();
+        let low_e = Note::from_midi(40).unwrap().frequency(reference);
+        for frame in 0..80 {
+            let hz = low_e * (if frame % 2 == 0 { -1.0_f32 } else { 1.0 } / 1200.0).exp2();
+            let reading = session.observe(hz, 0.99).unwrap();
+            assert_eq!(reading.target_index, Some(0));
+            assert_eq!(reading.note.unwrap().to_string(), "E2");
+            assert_eq!(reading.frequency_hz, Some(hz));
+            assert!(reading.cents.unwrap().abs() < 1.01);
+            if frame >= 2 {
+                assert_eq!(reading.status, TunerStatus::InTune);
+                assert_eq!(session.string_states()[0], StringState::Tuned);
+                assert_eq!(session.guided_target, Some(1));
+            }
+            assert!(
+                session.string_states()[1..]
+                    .iter()
+                    .all(|state| *state == StringState::Untouched)
+            );
+        }
+        // The suggested A2 still appears when the live note is no longer there.
+        let silent = session.clear_signal(TunerStatus::NoSignal);
+        assert_eq!(silent.target_index, Some(1));
+        assert_eq!(silent.frequency_hz, None);
+        assert_eq!(session.locked_target_index(), None);
+    }
+
+    #[test]
+    fn explicit_lock_overrides_pending_guided_progression_and_reset_clears_guidance() {
+        let mut session = session(SessionConfig {
+            tuned_frames: 1,
+            auto_advance: true,
+            ..SessionConfig::default()
+        });
+        session.observe(82.40689, 1.0).unwrap();
+        assert_eq!(
+            session.clear_signal(TunerStatus::NoSignal).target_index,
+            Some(1)
+        );
+        session.select_target(Some(0)).unwrap();
+        let locked = session.observe(82.40689, 1.0).unwrap();
+        assert_eq!(locked.target_index, Some(0));
+        assert_eq!(locked.status, TunerStatus::InTune);
+        assert_eq!(session.locked_target_index(), Some(0));
+        assert_eq!(session.observe(110.0, 1.0).unwrap().target_index, Some(0));
+        session.select_target(None).unwrap();
+        session.reset_progress();
+        assert_eq!(session.locked_target_index(), None);
+        assert_eq!(session.observe(110.0, 1.0).unwrap().target_index, Some(1));
+        assert_eq!(
+            session.clear_signal(TunerStatus::NoSignal).target_index,
+            Some(0)
+        );
+        session.reset_progress();
+        assert_eq!(
+            session.clear_signal(TunerStatus::NoSignal).target_index,
+            None
+        );
+    }
+
+    #[test]
+    fn guided_unison_courses_require_new_attack_after_previous_string() {
+        let tuning = Tuning::new(
+            "unison",
+            "Paired strings",
+            vec![
+                TuningTarget::new("2 · 1", 59, ReferencePitch::default()).unwrap(),
+                TuningTarget::new("2 · 2", 59, ReferencePitch::default()).unwrap(),
+            ],
+        )
+        .unwrap();
+        let mut session = TunerSession::new(
+            tuning,
+            SessionConfig {
+                tuned_frames: 1,
+                auto_advance: true,
+                ..SessionConfig::default()
+            },
+        )
+        .unwrap();
+        let frequency = Note::from_midi(59)
+            .unwrap()
+            .frequency(ReferencePitch::default());
+        assert_eq!(
+            session.observe(frequency, 1.0).unwrap().target_index,
+            Some(0)
+        );
+        let ringing = session.observe(frequency, 1.0).unwrap();
+        assert_eq!(ringing.target_index, Some(1));
+        assert_eq!(ringing.status, TunerStatus::NoSignal);
+        assert!(!ringing.is_complete);
+        session.clear_signal(TunerStatus::NoSignal);
+        let next_attack = session.observe(frequency, 1.0).unwrap();
+        assert_eq!(next_attack.target_index, Some(1));
+        assert_eq!(next_attack.status, TunerStatus::InTune);
+        assert!(next_attack.is_complete);
+    }
+
+    #[test]
+    fn automatic_detection_can_revisit_a_completed_string_after_guidance_moves_on() {
+        let reference = ReferencePitch::default();
+        let targets = [40, 45, 50, 55, 59, 64]
+            .into_iter()
+            .enumerate()
+            .map(|(index, midi)| {
+                TuningTarget::new((6 - index).to_string(), midi, reference).unwrap()
+            })
+            .collect();
+        let tuning = Tuning::new("classical", "Nylon E Standard", targets).unwrap();
+        let mut session = TunerSession::new(
+            tuning,
+            SessionConfig {
+                auto_advance: true,
+                ..SessionConfig::default()
+            },
+        )
+        .unwrap();
+        for (index, midi) in [(0, 40), (1, 45), (0, 40), (5, 64)] {
+            // AUTO must follow the actual new pluck, including a completed
+            // string or a string skipped ahead of the suggested next one.
+            session.begin_pluck();
+            let frequency = Note::from_midi(midi).unwrap().frequency(reference);
+            for frame in 0..3 {
+                let reading = session.observe(frequency, 0.99).unwrap();
+                assert_eq!(reading.target_index, Some(index));
+                assert_eq!(reading.note, Some(Note::from_midi(midi).unwrap()));
+                assert!(reading.cents.unwrap().abs() < 0.01);
+                if frame == 2 {
+                    assert_eq!(reading.status, TunerStatus::InTune);
+                }
+            }
+        }
+        assert_eq!(session.locked_target_index(), None);
+        assert_eq!(session.string_states()[2], StringState::Untouched);
+    }
+
+    #[test]
+    fn only_an_explicit_lock_can_compare_low_e_to_the_d_string() {
+        let reference = ReferencePitch::default();
+        let targets = [40, 45, 50, 55, 59, 64]
+            .into_iter()
+            .enumerate()
+            .map(|(index, midi)| {
+                TuningTarget::new((6 - index).to_string(), midi, reference).unwrap()
+            })
+            .collect();
+        let tuning = Tuning::new("classical", "Nylon E Standard", targets).unwrap();
+        let mut session = TunerSession::new(
+            tuning,
+            SessionConfig {
+                tuned_frames: 1,
+                auto_advance: true,
+                ..SessionConfig::default()
+            },
+        )
+        .unwrap();
+        let low_e = Note::from_midi(40).unwrap().frequency(reference);
+        session.select_target(Some(2)).unwrap();
+        let locked = session.observe(low_e, 0.99).unwrap();
+        assert_eq!(locked.note.unwrap().to_string(), "D3");
+        assert!((locked.cents.unwrap() + 1000.0).abs() < 0.01);
+        session.select_target(None).unwrap();
+        let automatic = session.observe(low_e, 0.99).unwrap();
+        assert_eq!(automatic.target_index, Some(0));
+        assert_eq!(automatic.note.unwrap().to_string(), "E2");
+        assert!(automatic.cents.unwrap().abs() < 0.01);
+    }
+
+    #[test]
+    fn fresh_pluck_restarts_confirmation_without_releasing_an_explicit_lock() {
+        let mut session = session(SessionConfig {
+            auto_advance: true,
+            ..SessionConfig::default()
+        });
+        session.select_target(Some(0)).unwrap();
+        for _ in 0..3 {
+            session.observe(82.40689, 1.0).unwrap();
+        }
+        assert_eq!(session.string_states()[0], StringState::Tuned);
+        session.begin_pluck();
+        assert_eq!(session.locked_target_index(), Some(0));
+        assert_eq!(
+            session.observe(82.40689, 1.0).unwrap().status,
+            TunerStatus::Unstable
+        );
+        assert_eq!(session.observe(110.0, 1.0).unwrap().target_index, Some(0));
+        assert_eq!(session.string_states()[1], StringState::Untouched);
+        assert_eq!(session.locked_target_index(), Some(0));
     }
 }
