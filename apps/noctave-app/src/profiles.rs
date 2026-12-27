@@ -241,13 +241,15 @@ pub(super) fn bind(ui: &MainWindow, state: Rc<RefCell<AppState>>) {
                     state.active_profile = Some(profile.id.clone());
                     fill_editor(&ui, &profile);
                     ui.set_reference_input(profile.reference_hz.to_string().into());
-                    ui.set_reference_label(format!("A4 · {} Hz", profile.reference_hz).into());
-                    ui.set_capture_summary("".into());
+                    ui.set_reference_label(format!("A4 {} Hz", profile.reference_hz).into());
+                    ui.set_capture_summary("Ready to capture".into());
+                    ui.set_intonation_action("".into());
                     ui.set_intonation_result(
-                        "Capture an open string and its 12th-fret note on the Tuner screen.".into(),
+                        "Capture an open string, then play the same string at fret 12.".into(),
                     );
                     ui.set_stability_result(
-                        "Save a baseline, play your instrument, then rescan every string.".into(),
+                        "Save a baseline of every string, play normally, then compare a rescan."
+                            .into(),
                     );
                     refresh_library(&ui, &state);
                     render(&ui, &state, &Snapshot::default());
@@ -408,6 +410,10 @@ mod tests {
             baseline_id: None,
             recorded_complete: false,
             active_profile: Some(original.id.clone()),
+            last_snapshot: Snapshot::default(),
+            render_cache: std::cell::RefCell::new(crate::RenderCache::default()),
+            user_paused: false,
+            permission_attempts: 0,
         };
         let mut pending = state.data.clone();
         pending.profiles[0].name = "Unsaved rename".into();

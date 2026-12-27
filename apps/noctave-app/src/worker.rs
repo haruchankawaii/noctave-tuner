@@ -31,6 +31,8 @@ pub enum Command {
     Listen(bool),
     SelectTarget(Option<usize>, u64),
     Reset(u64),
+    /// Temporarily suppress detection while playing a reference tone or chime.
+    MuteUntil(Instant),
     Shutdown,
 }
 
@@ -42,6 +44,7 @@ pub struct Snapshot {
     pub measured: Vec<Option<PitchMeasurement>>,
     pub measurement: Option<PitchMeasurement>,
     pub locked_target: Option<usize>,
+    pub signal_level: f32,
     pub source: String,
     pub error: Option<String>,
     pub running: bool,
@@ -58,6 +61,7 @@ impl Default for Snapshot {
             measured: Vec::new(),
             measurement: None,
             locked_target: None,
+            signal_level: 0.0,
             source: "Microphone off".into(),
             error: None,
             running: false,
@@ -110,6 +114,93 @@ fn publish(shared: &Mutex<Snapshot>, snapshot: &mut Snapshot) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn handle_command(
+    command: Command,
+    config: &mut Config,
+    tuner: &mut TunerSession,
+    pipeline: &mut PitchPipeline,
+    capture: &mut Option<Capture>,
+    decimator: &mut Option<FirDecimator>,
+    requested: &mut bool,
+    frame: &mut Vec<f32>,
+    latest: &mut Snapshot,
+    mute_until: &mut Option<Instant>,
+    shared: &Mutex<Snapshot>,
+) -> bool {
+    match command {
+        Command::Shutdown => return true,
+        Command::Listen(value) => {
+            *requested = value;
+            latest.error = None;
+        }
+        Command::MuteUntil(until) => {
+            *mute_until = Some(until);
+            pipeline.reset();
+            frame.clear();
+            latest.measurement = None;
+        }
+        Command::Configure(next) => match session(&next) {
+            Ok(new_session) => {
+                *tuner = new_session;
+                *config = next;
+                latest.revision = config.revision;
+                *pipeline = PitchPipeline::new(config);
+                frame.clear();
+                latest.measurement = None;
+                if let Some(capture) = capture {
+                    *decimator = Some(FirDecimator::new(
+                        capture.sample_rate,
+                        minimum_analysis_rate(config),
+                    ));
+                    while capture.samples.pop().is_ok() {}
+                }
+                latest.reading = None;
+                latest.measured = vec![None; tuner.string_states().len()];
+                latest.error = None;
+            }
+            Err(error) => latest.error = Some(error.to_string()),
+        },
+        Command::SelectTarget(index, revision) => {
+            config.revision = revision;
+            latest.revision = revision;
+            if let Err(error) = tuner.select_target(index) {
+                latest.error = Some(error.to_string());
+            }
+            pipeline.reset();
+            frame.clear();
+            latest.measurement = None;
+            latest.reading = Some(tuner.clear_signal(TunerStatus::NoSignal));
+            if let Some(input) = capture {
+                while input.samples.pop().is_ok() {}
+            }
+            if let Some(filter) = decimator {
+                filter.reset();
+            }
+        }
+        Command::Reset(revision) => {
+            config.revision = revision;
+            latest.revision = revision;
+            tuner.reset_progress();
+            pipeline.reset();
+            latest.measured.fill(None);
+            frame.clear();
+            latest.measurement = None;
+            latest.reading = None;
+            if let Some(input) = capture {
+                while input.samples.pop().is_ok() {}
+            }
+            if let Some(filter) = decimator {
+                filter.reset();
+            }
+        }
+    }
+    latest.states = tuner.string_states().to_vec();
+    latest.locked_target = tuner.locked_target_index();
+    publish(shared, latest);
+    false
+}
+
 fn process(
     mut config: Config,
     capture_gate: Arc<AtomicBool>,
@@ -132,72 +223,52 @@ fn process(
         ..Snapshot::default()
     };
     let mut last_audio = Instant::now();
+    let mut mute_until: Option<Instant> = None;
+    let mut stream_samples: usize = 0;
+    let mut stream_peak: f32 = 0.0;
+    let mut logged_health = false;
+    let mut fallback_tried = false;
     loop {
-        while let Ok(command) = receiver.try_recv() {
-            match command {
-                Command::Shutdown => return,
-                Command::Listen(value) => {
-                    requested = value;
-                    latest.error = None;
-                }
-                Command::Configure(next) => match session(&next) {
-                    Ok(new_session) => {
-                        tuner = new_session;
-                        config = next;
-                        latest.revision = config.revision;
-                        pipeline = PitchPipeline::new(&config);
-                        frame.clear();
-                        latest.measurement = None;
-                        if let Some(capture) = &mut capture {
-                            decimator = Some(FirDecimator::new(
-                                capture.sample_rate,
-                                minimum_analysis_rate(&config),
-                            ));
-                            while capture.samples.pop().is_ok() {}
-                        }
-                        latest.reading = None;
-                        latest.measured = vec![None; tuner.string_states().len()];
-                        latest.error = None;
-                    }
-                    Err(error) => latest.error = Some(error.to_string()),
-                },
-                Command::SelectTarget(index, revision) => {
-                    config.revision = revision;
-                    latest.revision = revision;
-                    if let Err(error) = tuner.select_target(index) {
-                        latest.error = Some(error.to_string());
-                    }
-                    pipeline.reset();
-                    frame.clear();
-                    latest.measurement = None;
-                    latest.reading = Some(tuner.clear_signal(TunerStatus::NoSignal));
-                    if let Some(input) = &mut capture {
-                        while input.samples.pop().is_ok() {}
-                    }
-                    if let Some(filter) = &mut decimator {
-                        filter.reset();
+        // When the microphone is off and not requested, block on the command
+        // channel (0% CPU, zero wakeups) instead of polling at 250 Hz.
+        if capture.is_none() && !requested {
+            match receiver.recv() {
+                Ok(command) => {
+                    if handle_command(
+                        command,
+                        &mut config,
+                        &mut tuner,
+                        &mut pipeline,
+                        &mut capture,
+                        &mut decimator,
+                        &mut requested,
+                        &mut frame,
+                        &mut latest,
+                        &mut mute_until,
+                        &shared,
+                    ) {
+                        return;
                     }
                 }
-                Command::Reset(revision) => {
-                    config.revision = revision;
-                    latest.revision = revision;
-                    tuner.reset_progress();
-                    pipeline.reset();
-                    latest.measured.fill(None);
-                    frame.clear();
-                    latest.measurement = None;
-                    latest.reading = None;
-                    if let Some(input) = &mut capture {
-                        while input.samples.pop().is_ok() {}
-                    }
-                    if let Some(filter) = &mut decimator {
-                        filter.reset();
-                    }
-                }
+                Err(_) => return,
             }
-            latest.states = tuner.string_states().to_vec();
-            latest.locked_target = tuner.locked_target_index();
-            publish(&shared, &mut latest);
+        }
+        while let Ok(command) = receiver.try_recv() {
+            if handle_command(
+                command,
+                &mut config,
+                &mut tuner,
+                &mut pipeline,
+                &mut capture,
+                &mut decimator,
+                &mut requested,
+                &mut frame,
+                &mut latest,
+                &mut mute_until,
+                &shared,
+            ) {
+                return;
+            }
         }
         let enabled = capture_requested(&mut requested, capture_gate.load(Ordering::Acquire));
         if !enabled && capture.is_some() {
@@ -206,15 +277,24 @@ fn process(
             frame.clear();
             pipeline.reset();
             latest.measurement = None;
+            latest.signal_level = 0.0;
             latest.running = false;
             latest.source = "Microphone off".into();
             latest.reading = Some(tuner.clear_signal(TunerStatus::NoSignal));
+            stream_samples = 0;
+            stream_peak = 0.0;
+            logged_health = false;
+            fallback_tried = false;
             publish(&shared, &mut latest);
         }
         if enabled && capture.is_none() {
             match Capture::open() {
                 Ok(input) => {
                     pipeline.reset();
+                    noctave_platform::log_info(&format!(
+                        "capture open: {} @ {} Hz",
+                        input.device_name, input.sample_rate
+                    ));
                     latest.source = format!(
                         "{} · {} Hz · audio processed locally",
                         input.device_name, input.sample_rate
@@ -227,9 +307,14 @@ fn process(
                     decimator = Some(filter);
                     frame.reserve(required);
                     last_audio = Instant::now();
+                    stream_samples = 0;
+                    stream_peak = 0.0;
+                    logged_health = false;
+                    fallback_tried = false;
                     capture = Some(input);
                 }
                 Err(error) => {
+                    noctave_platform::log_info(&format!("capture open failed: {error}"));
                     latest.error = Some(error.to_string());
                     requested = false;
                 }
@@ -245,6 +330,18 @@ fn process(
             let Some(filter) = &mut decimator else {
                 continue;
             };
+            if mute_until.is_some_and(|until| Instant::now() < until) {
+                while input.samples.pop().is_ok() {
+                    last_audio = Instant::now();
+                }
+                frame.clear();
+                pipeline.reset();
+                filter.reset();
+                latest.signal_level = 0.0;
+                thread::sleep(Duration::from_millis(8));
+                continue;
+            }
+            mute_until = None;
             let analysis_rate = filter.output_sample_rate();
             let required = frame_len(analysis_rate, &config);
             // Drop backlog after an overrun; stale samples must not appear as current pitch.
@@ -255,9 +352,15 @@ fn process(
                 latest.measurement = None;
                 filter.reset();
             }
+            let mut need_fallback = false;
             while frame.len() < required {
                 match input.samples.pop() {
                     Ok(sample) => {
+                        stream_samples = stream_samples.saturating_add(1);
+                        let abs = sample.abs();
+                        if abs > stream_peak {
+                            stream_peak = abs;
+                        }
                         if let Some(sample) = filter.push(sample) {
                             frame.push(sample);
                         }
@@ -266,11 +369,71 @@ fn process(
                     Err(_) => break,
                 }
             }
+            // Log one-shot capture health after ~0.5s so live mic amplitude is
+            // verifiable on real hardware; auto-switch if an OEM preset streams pure zeros.
+            if !logged_health && stream_samples >= (input.sample_rate as usize / 2) {
+                logged_health = true;
+                let peak_db = if stream_peak > 1e-6 {
+                    20.0 * stream_peak.log10()
+                } else {
+                    -120.0
+                };
+                noctave_platform::log_info(&format!(
+                    "capture health (0.5s): {} samples={}, peak={:.5} ({:.1} dBFS)",
+                    input.device_name, stream_samples, stream_peak, peak_db
+                ));
+            }
+            if !fallback_tried
+                && stream_samples >= (input.sample_rate as usize * 3 / 2)
+                && stream_peak == 0.0
+            {
+                need_fallback = true;
+            }
+            if need_fallback {
+                fallback_tried = true;
+                noctave_platform::log_info(&format!(
+                    "capture silent watchdog triggered on {}; switching to fallback",
+                    input.device_name
+                ));
+                capture = None;
+                decimator = None;
+                frame.clear();
+                pipeline.reset();
+                if let Ok(fallback) = Capture::open_fallback() {
+                    noctave_platform::log_info(&format!(
+                        "capture fallback open: {} @ {} Hz",
+                        fallback.device_name, fallback.sample_rate
+                    ));
+                    latest.source = format!(
+                        "{} · {} Hz · audio processed locally",
+                        fallback.device_name, fallback.sample_rate
+                    );
+                    let filter =
+                        FirDecimator::new(fallback.sample_rate, minimum_analysis_rate(&config));
+                    let required = frame_len(filter.output_sample_rate(), &config);
+                    decimator = Some(filter);
+                    frame.reserve(required);
+                    last_audio = Instant::now();
+                    stream_samples = 0;
+                    stream_peak = 0.0;
+                    logged_health = false;
+                    capture = Some(fallback);
+                    publish(&shared, &mut latest);
+                }
+                continue;
+            }
             if frame.len() == required {
-                // Gate timings follow audio consumed, including long bass-note
-                // windows; worker scheduling does not affect qualification.
-                let hop = required / 2;
+                // High-rate sliding hop (~16 ms / 60 Hz) while keeping the full
+                // analysis window for sub-cent low-frequency precision.
+                let hop = (analysis_rate as usize / 60).clamp(128, required / 2);
                 let elapsed = Duration::from_secs_f64(hop as f64 / analysis_rate as f64);
+                let envelope_rms = noctave_dsp::ac_rms(&frame);
+                // Map -66..0 dBFS onto 0.0..=1.0 so even soft acoustic plucks give immediate visual feedback.
+                latest.signal_level = if envelope_rms > 5e-5 {
+                    ((20.0 * envelope_rms.log10() + 66.0) / 60.0).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
                 let (reading, measurement) =
                     pipeline.analyze(&frame, analysis_rate, elapsed, &mut tuner);
                 latest.measurement = measurement;
@@ -285,7 +448,7 @@ fn process(
                 latest.locked_target = tuner.locked_target_index();
                 latest.updated_at = Instant::now();
                 publish(&shared, &mut latest);
-                // 50% overlap gives regular analysis updates with reused allocation.
+                // Slide window forward by hop with zero heap allocation.
                 frame.copy_within(hop.., 0);
                 frame.truncate(required - hop);
             } else if last_audio.elapsed() > Duration::from_secs(2) {
@@ -294,7 +457,7 @@ fn process(
                 requested = false;
             }
         }
-        thread::sleep(Duration::from_millis(4));
+        thread::sleep(Duration::from_millis(2));
     }
 }
 
@@ -305,6 +468,7 @@ struct PitchPipeline {
     quality: SignalQualityGate,
     smoother: FrequencySmoother,
     recent: std::collections::VecDeque<(f32, f32)>,
+    interrupted_for: Duration,
 }
 
 impl PitchPipeline {
@@ -320,6 +484,7 @@ impl PitchPipeline {
             quality: SignalQualityGate::new(config.session.confidence_threshold),
             smoother: FrequencySmoother::new(config.smoothing),
             recent: std::collections::VecDeque::with_capacity(5),
+            interrupted_for: Duration::ZERO,
         }
     }
 
@@ -328,6 +493,7 @@ impl PitchPipeline {
         self.quality.reset();
         self.smoother.reset();
         self.recent.clear();
+        self.interrupted_for = Duration::ZERO;
     }
 
     fn analyze(
@@ -359,11 +525,14 @@ impl PitchPipeline {
         } = decision
             && let Some((frequency, confidence)) = candidate
         {
+            self.interrupted_for = Duration::ZERO;
             if reset_history {
                 self.smoother.reset();
                 self.recent.clear();
             }
-            if new_pluck {
+            if new_pluck && reset_history {
+                tuner.begin_confirmed_note_change();
+            } else if new_pluck {
                 tuner.begin_pluck();
             }
             if self.recent.len() == 5 {
@@ -375,7 +544,10 @@ impl PitchPipeline {
             let reading = tuner
                 .observe(frequency, confidence)
                 .unwrap_or_else(|_| tuner.clear_signal(TunerStatus::Unstable));
-            return (reading, measurement);
+            return (
+                reading,
+                measurement.filter(|_| reading.frequency_hz.is_some()),
+            );
         }
         self.recent.clear();
         let status = match decision {
@@ -387,7 +559,19 @@ impl PitchPipeline {
             SignalDecision::TooNoisy => TunerStatus::TooNoisy,
             _ => TunerStatus::Unstable,
         };
-        (tuner.clear_signal(status), None)
+        self.interrupted_for += elapsed;
+        let reading = if status == TunerStatus::Unstable
+            && self.interrupted_for <= Duration::from_millis(180)
+        {
+            // A brief pick transient must not move AUTO to the next guide or
+            // restart a confirmed same-string sustain. It still has no live
+            // frequency/cents and cannot enter setup measurements. Longer
+            // uncertainty or real quiet/noisy input resets confirmation.
+            tuner.interrupt_signal(status)
+        } else {
+            tuner.clear_signal(status)
+        };
+        (reading, None)
     }
 }
 
@@ -464,6 +648,172 @@ mod tests {
     fn next_noise(state: &mut u32) -> f32 {
         *state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         ((*state >> 8) as f32 / 8_388_607.5) - 1.0
+    }
+
+    fn standard_classical_config() -> Config {
+        let mut config = classical_config();
+        config.session.auto_advance = true;
+        config.tuning = Some(
+            Tuning::new(
+                "classical",
+                "Nylon E Standard",
+                [40, 45, 50, 55, 59, 64]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, midi)| {
+                        noctave_tuner_core::TuningTarget::new(
+                            (6 - index).to_string(),
+                            midi,
+                            config.session.reference_pitch,
+                        )
+                        .unwrap()
+                    })
+                    .collect(),
+            )
+            .unwrap(),
+        );
+        config
+    }
+
+    #[test]
+    fn same_string_replucks_keep_confirmation_and_never_flash_the_next_guide() {
+        let config = standard_classical_config();
+        let mut pipeline = PitchPipeline::new(&config);
+        let mut tuner = session(&config).unwrap();
+        let hz = config.tuning.as_ref().unwrap().targets[0].frequency_hz;
+        let elapsed = Duration::from_millis(40);
+        let pitch = |frequency| {
+            PitchState::Detected(noctave_pitch::PitchEstimate {
+                frequency_hz: frequency,
+                confidence: 0.999,
+            })
+        };
+        let envelope = |amplitude| SignalEnvelope::from_frame(&tone(hz, amplitude, 1600));
+        for _ in 0..10 {
+            pipeline.apply_candidate(pitch(hz), envelope(0.025), elapsed, &mut tuner);
+        }
+        assert_eq!(tuner.string_states()[0], StringState::Tuned);
+        for pluck in 0..12 {
+            let current = hz * (((pluck % 3) as f32 - 1.0) / 1200.0).exp2();
+            let attack = SignalEnvelope {
+                rms: 0.06,
+                head_rms: 0.018,
+                tail_rms: 0.07,
+                clipping_ratio: 0.0,
+                valid: true,
+            };
+            let (reading, measurement) =
+                pipeline.apply_candidate(pitch(current), attack, elapsed, &mut tuner);
+            assert_eq!(reading.target_index, Some(0));
+            assert!(reading.frequency_hz.is_none());
+            assert!(measurement.is_none());
+            let mut first_live = None;
+            for _ in 0..8 {
+                let (reading, _) =
+                    pipeline.apply_candidate(pitch(current), envelope(0.12), elapsed, &mut tuner);
+                assert_eq!(reading.target_index, Some(0));
+                if reading.frequency_hz.is_some() {
+                    first_live.get_or_insert(reading.status);
+                }
+            }
+            assert_eq!(first_live, Some(TunerStatus::InTune));
+            for _ in 0..5 {
+                pipeline.apply_candidate(pitch(current), envelope(0.025), elapsed, &mut tuner);
+            }
+            assert_eq!(tuner.string_states()[0], StringState::Tuned);
+            assert_eq!(tuner.string_states()[1], StringState::Untouched);
+        }
+    }
+
+    #[test]
+    fn long_uncertainty_still_requires_fresh_in_tune_confirmation() {
+        let config = standard_classical_config();
+        let mut pipeline = PitchPipeline::new(&config);
+        let mut tuner = session(&config).unwrap();
+        let hz = config.tuning.as_ref().unwrap().targets[0].frequency_hz;
+        let elapsed = Duration::from_millis(40);
+        let envelope = SignalEnvelope::from_frame(&tone(hz, 0.04, 1600));
+        let pitch = |frequency| {
+            PitchState::Detected(noctave_pitch::PitchEstimate {
+                frequency_hz: frequency,
+                confidence: 0.999,
+            })
+        };
+        for _ in 0..10 {
+            pipeline.apply_candidate(pitch(hz), envelope, elapsed, &mut tuner);
+        }
+        // Alternating rejected estimates cannot preserve old confirmation forever.
+        for frequency in [160.0, 210.0, 160.0, 210.0, 160.0, 210.0, 160.0, 210.0] {
+            let (reading, measurement) =
+                pipeline.apply_candidate(pitch(frequency), envelope, elapsed, &mut tuner);
+            assert!(reading.frequency_hz.is_none());
+            assert!(measurement.is_none());
+            assert_ne!(reading.status, TunerStatus::InTune);
+            assert_eq!(reading.target_index, Some(0));
+        }
+        let mut first_live = None;
+        for _ in 0..6 {
+            let (reading, _) = pipeline.apply_candidate(pitch(hz), envelope, elapsed, &mut tuner);
+            if reading.frequency_hz.is_some() {
+                first_live.get_or_insert(reading.status);
+            }
+        }
+        assert_eq!(first_live, Some(TunerStatus::Unstable));
+    }
+
+    #[test]
+    fn real_repeated_nylon_plucks_follow_peg_motion_without_switching_strings() {
+        let config = standard_classical_config();
+        let sample_rate = 16_000;
+        let length = frame_len(sample_rate, &config);
+        let hop = length / 2;
+        let elapsed = Duration::from_secs_f64(hop as f64 / sample_rate as f64);
+        let base = config.tuning.as_ref().unwrap().targets[0].frequency_hz;
+        let mut phase = 0.0_f32;
+        let audio: Vec<_> = (0..sample_rate * 5)
+            .map(|index| {
+                let time = index as f32 / sample_rate as f32;
+                let hz = base * ((-30.0 + 12.0 * time) / 1200.0).exp2();
+                phase += std::f32::consts::TAU * hz / sample_rate as f32;
+                let pluck_time = time % 0.38;
+                let level =
+                    0.008 + 0.08 * (1.0 - (-pluck_time / 0.015).exp()) * (-pluck_time / 0.23).exp();
+                level * (phase.sin() + 0.20 * (phase * 2.0).sin() + 0.08 * (phase * 3.0).sin())
+            })
+            .collect();
+        let mut pipeline = PitchPipeline::new(&config);
+        let mut tuner = session(&config).unwrap();
+        let mut live = 0;
+        let mut total = 0;
+        let mut last = None;
+        for start in (0..audio.len() - length).step_by(hop) {
+            let time = (start + length) as f32 / sample_rate as f32;
+            let (reading, measurement) = pipeline.analyze(
+                &audio[start..start + length],
+                sample_rate,
+                elapsed,
+                &mut tuner,
+            );
+            if time > 0.3 {
+                total += 1;
+                assert_eq!(reading.target_index, Some(0));
+                if let Some(hz) = reading.frequency_hz {
+                    live += 1;
+                    let expected = base * ((-30.0 + 12.0 * time) / 1200.0).exp2();
+                    assert!((1200.0 * (hz / expected).log2()).abs() < 14.0);
+                    last = Some(hz);
+                } else {
+                    assert!(measurement.is_none());
+                }
+            }
+        }
+        assert!(live * 100 / total >= 75, "live {live}/{total}");
+        assert!(1200.0 * (last.unwrap() / base).log2() > 14.0);
+        assert!(
+            tuner.string_states()[1..]
+                .iter()
+                .all(|state| *state == StringState::Untouched)
+        );
     }
 
     fn waiting_unison_pair() -> (Config, PitchPipeline, TunerSession, Vec<f32>, Duration) {
@@ -814,7 +1164,9 @@ mod tests {
         assert!(measurement.is_none());
         let (recovered, measurement) =
             pipeline.apply_candidate(pitch(82.4069), envelope, elapsed, &mut tuner);
-        assert_eq!(recovered.status, TunerStatus::Unstable);
+        // The current good estimate resumes same-string confirmation after a
+        // bounded interruption, while setup still needs five new good frames.
+        assert_eq!(recovered.status, TunerStatus::InTune);
         assert!((recovered.frequency_hz.unwrap() - 82.4069).abs() < 0.001);
         assert!(
             measurement.is_none(),
@@ -1007,6 +1359,389 @@ mod tests {
                 let error = 1200.0 * (pitch.frequency_hz / hz).log2();
                 assert!(error.abs() < 3.0, "{hz} Hz at {input_rate}: {error} cents");
             }
+        }
+    }
+
+    /// Physical Karplus-Strong + weak-fundamental + loud-pluck tension-sharpening
+    /// guitar model with broadband pick scrape and room noise.
+    fn realistic_guitar_pluck(
+        target_hz: f32,
+        sample_rate: u32,
+        duration_s: f32,
+        initial_sharp_cents: f32,
+        room_noise_amp: f32,
+        seed: &mut u32,
+    ) -> Vec<f32> {
+        let total = (sample_rate as f32 * duration_s) as usize;
+        let delay = (sample_rate as f32 / target_hz).round().max(8.0) as usize;
+        let mut ring = vec![0.0_f32; delay];
+        for sample in &mut ring {
+            *sample = next_noise(seed);
+        }
+        let mut ks = Vec::with_capacity(total);
+        let mut pos = 0usize;
+        for _ in 0..total {
+            let next_pos = (pos + 1) % delay;
+            let val = 0.996 * 0.5 * (ring[pos] + ring[next_pos]);
+            ring[pos] = val;
+            pos = next_pos;
+            ks.push(val);
+        }
+        let mut phase = 0.0_f32;
+        (0..total)
+            .map(|i| {
+                let t = i as f32 / sample_rate as f32;
+                let sharp_cents = initial_sharp_cents * (-t / 0.14).exp();
+                let inst_hz = target_hz * (sharp_cents / 1200.0).exp2();
+                phase += std::f32::consts::TAU * inst_hz / sample_rate as f32;
+                let env = (1.0 - (-t / 0.008).exp()) * (-t / 1.1).exp();
+                // Acoustic low-E often has 2nd harmonic >2x stronger than fundamental + slight inharmonicity.
+                let body = env
+                    * (0.14 * phase.sin()
+                        + 0.30 * (phase * 2.0004).sin()
+                        + 0.16 * (phase * 3.0012).sin()
+                        + 0.07 * (phase * 4.0025).sin());
+                let pick_burst = if t < 0.014 {
+                    0.35 * (1.0 - t / 0.014) * next_noise(seed)
+                } else {
+                    0.0
+                };
+                let noise = room_noise_amp * next_noise(seed);
+                (body + 0.14 * ks[i] + pick_burst + noise).clamp(-0.98, 0.98)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn realistic_loud_guitar_pluck_locks_fast_without_octave_errors() {
+        let profile = noctave_instruments::InstrumentKind::AcousticGuitar.detection_profile();
+        let config = Config {
+            revision: 0,
+            tuning: Some(
+                noctave_presets::built_in_presets()
+                    .into_iter()
+                    .find(|p| p.instrument == noctave_instruments::InstrumentKind::AcousticGuitar)
+                    .unwrap()
+                    .tuning,
+            ),
+            session: SessionConfig {
+                confidence_threshold: profile.confidence_threshold,
+                ..SessionConfig::default()
+            },
+            min_hz: profile.min_frequency_hz,
+            max_hz: profile.max_frequency_hz,
+            window_ms: profile.analysis_window_ms,
+            smoothing: profile.smoothing_factor,
+        };
+        let sample_rate = 16_000;
+        let length = frame_len(sample_rate, &config);
+        let hop = (sample_rate as usize / 60).clamp(128, length / 2);
+        let elapsed = Duration::from_secs_f64(hop as f64 / sample_rate as f64);
+        let mut seed = 0x1357_9BDF;
+
+        for (expected_idx, target) in config.tuning.as_ref().unwrap().targets.iter().enumerate() {
+            let mut pipeline = PitchPipeline::new(&config);
+            let mut tuner = session(&config).unwrap();
+            let audio = realistic_guitar_pluck(
+                target.frequency_hz,
+                sample_rate,
+                1.2,
+                28.0,
+                0.004,
+                &mut seed,
+            );
+            let mut first_lock_ms: Option<f32> = None;
+            let mut live_frames = 0usize;
+            let mut total_after_lock = 0usize;
+            let mut last_cents = 999.0_f32;
+            for start in (0..audio.len() - length).step_by(hop) {
+                let end_ms = (start + length) as f32 * 1000.0 / sample_rate as f32;
+                let (reading, _) = pipeline.analyze(
+                    &audio[start..start + length],
+                    sample_rate,
+                    elapsed,
+                    &mut tuner,
+                );
+                if let Some(hz) = reading.frequency_hz {
+                    if first_lock_ms.is_none() {
+                        first_lock_ms = Some(end_ms);
+                    }
+                    assert_eq!(
+                        reading.target_index,
+                        Some(expected_idx),
+                        "string {} ({:.2} Hz) mis-locked to {:?} at {:.2} Hz",
+                        target.label,
+                        target.frequency_hz,
+                        reading.target_index,
+                        hz
+                    );
+                    live_frames += 1;
+                    last_cents = reading.cents.unwrap_or(999.0);
+                }
+                if first_lock_ms.is_some() {
+                    total_after_lock += 1;
+                }
+            }
+            let lock_ms = first_lock_ms.expect("loud guitar pluck must lock onto pitch");
+            assert!(
+                lock_ms < 145.0,
+                "string {} locked too slowly: {lock_ms:.1} ms",
+                target.label
+            );
+            let coverage = live_frames * 100 / total_after_lock.max(1);
+            assert!(
+                coverage >= 80,
+                "string {} dropped too many frames: {coverage}% ({live_frames}/{total_after_lock})",
+                target.label
+            );
+            assert!(
+                last_cents.abs() < 6.0,
+                "string {} settled error too large: {last_cents:+.2} cents",
+                target.label
+            );
+        }
+    }
+
+    #[test]
+    fn realistic_guitar_in_noisy_room_and_soft_pluck_locks_cleanly() {
+        let profile = noctave_instruments::InstrumentKind::AcousticGuitar.detection_profile();
+        let config = Config {
+            revision: 0,
+            tuning: Some(
+                noctave_presets::built_in_presets()
+                    .into_iter()
+                    .find(|p| p.instrument == noctave_instruments::InstrumentKind::AcousticGuitar)
+                    .unwrap()
+                    .tuning,
+            ),
+            session: SessionConfig {
+                confidence_threshold: profile.confidence_threshold,
+                ..SessionConfig::default()
+            },
+            min_hz: profile.min_frequency_hz,
+            max_hz: profile.max_frequency_hz,
+            window_ms: profile.analysis_window_ms,
+            smoothing: profile.smoothing_factor,
+        };
+        let sample_rate = 16_000;
+        let length = frame_len(sample_rate, &config);
+        let hop = (sample_rate as usize / 60).clamp(128, length / 2);
+        let elapsed = Duration::from_secs_f64(hop as f64 / sample_rate as f64);
+        let mut seed = 0x2468_ACE1;
+
+        let mut pipeline = PitchPipeline::new(&config);
+        let mut tuner = session(&config).unwrap();
+        // 0.6s of realistic bedroom fan/AC ambient noise (~ -42 dBFS) before pluck
+        let mut audio: Vec<f32> = (0..(sample_rate * 6 / 10))
+            .map(|_| 0.012 * next_noise(&mut seed))
+            .collect();
+        // Then a moderate acoustic A2 pluck (~ -18 dBFS) in the same noisy room
+        let pluck: Vec<f32> = realistic_guitar_pluck(110.0, sample_rate, 1.2, 22.0, 0.0, &mut seed)
+            .into_iter()
+            .map(|s| s * 0.28 + 0.012 * next_noise(&mut seed))
+            .collect();
+        audio.extend(pluck);
+
+        let mut noise_false_positives = 0usize;
+        let mut locked_after_pluck_ms: Option<f32> = None;
+        let mut live = 0usize;
+        for start in (0..audio.len() - length).step_by(hop) {
+            let end_ms = (start + length) as f32 * 1000.0 / sample_rate as f32;
+            let (reading, _) = pipeline.analyze(
+                &audio[start..start + length],
+                sample_rate,
+                elapsed,
+                &mut tuner,
+            );
+            if end_ms < 580.0 {
+                if reading.frequency_hz.is_some() {
+                    noise_false_positives += 1;
+                }
+            } else if end_ms >= 620.0
+                && let Some(hz) = reading.frequency_hz
+            {
+                locked_after_pluck_ms.get_or_insert(end_ms - 600.0);
+                assert_eq!(reading.target_index, Some(1), "expected A2, got {hz} Hz");
+                live += 1;
+            }
+        }
+        assert_eq!(
+            noise_false_positives, 0,
+            "room noise must not trigger false notes"
+        );
+        let lock_ms = locked_after_pluck_ms.expect("soft pluck in noisy room must lock");
+        assert!(
+            lock_ms < 180.0,
+            "noisy-room lock took too long: {lock_ms:.1} ms"
+        );
+        assert!(live >= 45, "too few live frames in noisy room: {live}");
+    }
+
+    #[test]
+    fn realistic_guitar_peg_turn_tracks_realtime_at_60hz() {
+        let profile = noctave_instruments::InstrumentKind::ElectricGuitar6.detection_profile();
+        let config = Config {
+            revision: 0,
+            tuning: Some(
+                noctave_presets::built_in_presets()
+                    .into_iter()
+                    .find(|p| p.instrument == noctave_instruments::InstrumentKind::ElectricGuitar6)
+                    .unwrap()
+                    .tuning,
+            ),
+            session: SessionConfig {
+                confidence_threshold: profile.confidence_threshold,
+                ..SessionConfig::default()
+            },
+            min_hz: profile.min_frequency_hz,
+            max_hz: profile.max_frequency_hz,
+            window_ms: profile.analysis_window_ms,
+            smoothing: profile.smoothing_factor,
+        };
+        let sample_rate = 16_000;
+        let length = frame_len(sample_rate, &config);
+        let hop = (sample_rate as usize / 60).clamp(128, length / 2);
+        let elapsed = Duration::from_secs_f64(hop as f64 / sample_rate as f64);
+        let base_hz = 146.8324_f32; // D3 string
+        let mut seed = 0x55AA_33CC;
+        let mut phase = 0.0_f32;
+        // Turn tuning peg smoothly from -45c to +15c over 1.2s while string rings
+        let audio: Vec<f32> = (0..(sample_rate * 12 / 10))
+            .map(|i| {
+                let t = i as f32 / sample_rate as f32;
+                let sweep_cents = -45.0 + 50.0 * t;
+                let hz = base_hz * (sweep_cents / 1200.0).exp2();
+                phase += std::f32::consts::TAU * hz / sample_rate as f32;
+                let env = (1.0 - (-t / 0.01).exp()) * (-t / 1.4).exp();
+                let sig = env
+                    * (0.28 * phase.sin()
+                        + 0.24 * (phase * 2.0003).sin()
+                        + 0.12 * (phase * 3.0009).sin());
+                sig + 0.003 * next_noise(&mut seed)
+            })
+            .collect();
+
+        let mut pipeline = PitchPipeline::new(&config);
+        let mut tuner = session(&config).unwrap();
+        let mut live = 0usize;
+        let mut total = 0usize;
+        let mut max_err_cents = 0.0_f32;
+        let mut last_cents = -999.0_f32;
+        for start in (0..audio.len() - length).step_by(hop) {
+            let mid_t = (start + length / 2) as f32 / sample_rate as f32;
+            let (reading, _) = pipeline.analyze(
+                &audio[start..start + length],
+                sample_rate,
+                elapsed,
+                &mut tuner,
+            );
+            if mid_t > 0.15 {
+                total += 1;
+                if let Some(cents) = reading.cents {
+                    live += 1;
+                    let expected = -45.0 + 50.0 * mid_t;
+                    max_err_cents = max_err_cents.max((cents - expected).abs());
+                    last_cents = cents;
+                }
+            }
+        }
+        let coverage = live * 100 / total.max(1);
+        assert!(coverage >= 90, "peg turn coverage too low: {coverage}%");
+        assert!(
+            max_err_cents < 12.0,
+            "peg turn lag/error too high: {max_err_cents:.2} cents"
+        );
+        assert!(
+            last_cents > 8.0,
+            "meter must reach +15c end of sweep: {last_cents:+.2} cents"
+        );
+    }
+
+    #[test]
+    fn real_cc0_guitar_samples_lock_accurately_and_sustain_steadily() {
+        let profile = noctave_instruments::InstrumentKind::ElectricGuitar6.detection_profile();
+        let config = Config {
+            revision: 0,
+            tuning: Some(
+                noctave_presets::built_in_presets()
+                    .into_iter()
+                    .find(|p| p.instrument == noctave_instruments::InstrumentKind::ElectricGuitar6)
+                    .unwrap()
+                    .tuning,
+            ),
+            session: SessionConfig {
+                confidence_threshold: profile.confidence_threshold,
+                ..SessionConfig::default()
+            },
+            min_hz: profile.min_frequency_hz,
+            max_hz: profile.max_frequency_hz,
+            window_ms: profile.analysis_window_ms,
+            smoothing: profile.smoothing_factor,
+        };
+        let sample_rate = 16_000;
+        let length = frame_len(sample_rate, &config);
+        let hop = (sample_rate as usize / 60).clamp(128, length / 2);
+        let elapsed = Duration::from_secs_f64(hop as f64 / sample_rate as f64);
+
+        for (expected_idx, target) in config.tuning.as_ref().unwrap().targets.iter().enumerate() {
+            let audio =
+                noctave_audio::synthesize_reference_tone(target.frequency_hz, sample_rate, 1.15);
+            let mut pipeline = PitchPipeline::new(&config);
+            let mut tuner = session(&config).unwrap();
+            let mut sustain_cents = Vec::new();
+            for start in (0..audio.len() - length).step_by(hop) {
+                let end_s = (start + length) as f32 / sample_rate as f32;
+                let (reading, _) = pipeline.analyze(
+                    &audio[start..start + length],
+                    sample_rate,
+                    elapsed,
+                    &mut tuner,
+                );
+                if let Some(cents) = reading.cents {
+                    assert_eq!(
+                        reading.target_index,
+                        Some(expected_idx),
+                        "real CC0 {} mis-locked to {:?} (hz={:?}, cents={:+.1}) at {end_s:.3}s",
+                        target.label,
+                        reading.target_index,
+                        reading.frequency_hz,
+                        cents
+                    );
+                    assert!(
+                        cents.abs() < 25.0,
+                        "real CC0 {} jumped to {cents:+.1} cents at {end_s:.2}s",
+                        target.label
+                    );
+                    if (0.25..=0.95).contains(&end_s) {
+                        sustain_cents.push(cents);
+                    }
+                }
+            }
+            assert!(
+                sustain_cents.len() >= 30,
+                "real CC0 {} had too few sustain frames: {}",
+                target.label,
+                sustain_cents.len()
+            );
+            let min_c = sustain_cents.iter().copied().fold(f32::INFINITY, f32::min);
+            let max_c = sustain_cents
+                .iter()
+                .copied()
+                .fold(f32::NEG_INFINITY, f32::max);
+            let median = {
+                sustain_cents.sort_by(f32::total_cmp);
+                sustain_cents[sustain_cents.len() / 2]
+            };
+            assert!(
+                median.abs() < 4.0,
+                "real CC0 {} calibration off: median {median:+.2}c",
+                target.label
+            );
+            assert!(
+                (max_c - min_c) < 6.0,
+                "real CC0 {} sustain drifted too much: [{min_c:+.2}c .. {max_c:+.2}c]",
+                target.label
+            );
         }
     }
 }

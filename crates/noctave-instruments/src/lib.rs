@@ -135,91 +135,92 @@ impl InstrumentKind {
 
     pub fn detection_profile(self) -> DetectionProfile {
         let mut profile = DetectionProfile {
-            min_frequency_hz: 45.0,
+            min_frequency_hz: 55.0,
             max_frequency_hz: 1_400.0,
-            smoothing_factor: 0.4,
-            confidence_threshold: 0.85,
-            analysis_window_ms: 96,
-            attack_delay_ms: 20,
-            harmonic_tolerance: 0.12,
+            smoothing_factor: 0.24,
+            confidence_threshold: 0.83,
+            analysis_window_ms: 80,
+            attack_delay_ms: 16,
+            harmonic_tolerance: 0.16,
         };
         match self {
             Self::ElectricGuitar6 => {}
             Self::ElectricGuitar7 => {
-                profile.min_frequency_hz = 35.0;
-                profile.analysis_window_ms = 128;
+                profile.min_frequency_hz = 38.0;
+                profile.analysis_window_ms = 96;
             }
             Self::ElectricGuitar8 => {
-                profile.min_frequency_hz = 25.0;
-                profile.analysis_window_ms = 160;
+                profile.min_frequency_hz = 28.0;
+                profile.analysis_window_ms = 128;
             }
             Self::ElectricGuitar9 => {
-                profile.min_frequency_hz = 20.0;
-                profile.analysis_window_ms = 192;
+                profile.min_frequency_hz = 22.0;
+                profile.analysis_window_ms = 148;
             }
             Self::AcousticGuitar | Self::Guitar12 => {
-                profile.smoothing_factor = 0.3;
-                profile.attack_delay_ms = 30;
-                profile.harmonic_tolerance = 0.18;
-                profile.analysis_window_ms = 128;
+                profile.smoothing_factor = 0.22;
+                profile.attack_delay_ms = 20;
+                profile.confidence_threshold = 0.81;
+                profile.harmonic_tolerance = 0.20;
+                profile.analysis_window_ms = 88;
             }
             Self::ClassicalGuitar => {
-                profile.smoothing_factor = 0.28;
-                profile.attack_delay_ms = 40;
-                profile.confidence_threshold = 0.8;
-                profile.analysis_window_ms = 128;
+                profile.smoothing_factor = 0.22;
+                profile.attack_delay_ms = 24;
+                profile.confidence_threshold = 0.81;
+                profile.analysis_window_ms = 88;
             }
             Self::Bass4 | Self::Bass5 | Self::Bass6 | Self::DoubleBass => {
                 profile.min_frequency_hz = 25.0;
                 profile.max_frequency_hz = 600.0;
-                profile.smoothing_factor = 0.3;
-                profile.analysis_window_ms = 192;
-                profile.attack_delay_ms = 35;
-                profile.confidence_threshold = 0.88;
-                profile.harmonic_tolerance = 0.2;
+                profile.smoothing_factor = 0.22;
+                profile.analysis_window_ms = 144;
+                profile.attack_delay_ms = 24;
+                profile.confidence_threshold = 0.83;
+                profile.harmonic_tolerance = 0.22;
             }
             Self::UkuleleSoprano | Self::UkuleleConcert | Self::UkuleleTenor => {
                 profile.min_frequency_hz = 150.0;
                 profile.max_frequency_hz = 1_600.0;
-                profile.analysis_window_ms = 64;
-                profile.smoothing_factor = 0.45;
+                profile.analysis_window_ms = 56;
+                profile.smoothing_factor = 0.26;
             }
             Self::UkuleleBaritone => {
                 profile.min_frequency_hz = 100.0;
                 profile.max_frequency_hz = 1_400.0;
-                profile.analysis_window_ms = 80;
+                profile.analysis_window_ms = 64;
             }
             Self::Violin | Self::Mandolin => {
                 profile.min_frequency_hz = 150.0;
                 profile.max_frequency_hz = 2_500.0;
-                profile.analysis_window_ms = 64;
-                profile.smoothing_factor = 0.55;
+                profile.analysis_window_ms = 56;
+                profile.smoothing_factor = 0.28;
                 profile.attack_delay_ms = 10;
             }
             Self::Viola => {
                 profile.min_frequency_hz = 110.0;
                 profile.max_frequency_hz = 2_000.0;
-                profile.analysis_window_ms = 80;
-                profile.smoothing_factor = 0.5;
+                profile.analysis_window_ms = 64;
+                profile.smoothing_factor = 0.26;
                 profile.attack_delay_ms = 10;
             }
             Self::Cello => {
                 profile.min_frequency_hz = 50.0;
                 profile.max_frequency_hz = 1_200.0;
-                profile.analysis_window_ms = 128;
-                profile.smoothing_factor = 0.4;
+                profile.analysis_window_ms = 96;
+                profile.smoothing_factor = 0.24;
                 profile.attack_delay_ms = 15;
             }
             Self::Banjo => {
                 profile.min_frequency_hz = 100.0;
                 profile.max_frequency_hz = 2_000.0;
-                profile.analysis_window_ms = 80;
+                profile.analysis_window_ms = 64;
             }
             Self::Chromatic => {
                 profile.min_frequency_hz = 25.0;
                 profile.max_frequency_hz = 3_500.0;
-                profile.analysis_window_ms = 192;
-                profile.smoothing_factor = 0.45;
+                profile.analysis_window_ms = 128;
+                profile.smoothing_factor = 0.25;
                 profile.attack_delay_ms = 15;
             }
         }

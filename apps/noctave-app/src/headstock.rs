@@ -124,10 +124,28 @@ fn drawings() -> &'static HashMap<InstrumentKind, Vec<HeadstockRoute>> {
     })
 }
 
+/// Canonical headstock art asset ID for instruments that share a physical peg layout.
+pub fn headstock_visual_id(kind: InstrumentKind) -> &'static str {
+    match kind {
+        InstrumentKind::UkuleleSoprano | InstrumentKind::UkuleleBaritone => "ukulele-concert",
+        InstrumentKind::Viola | InstrumentKind::Cello | InstrumentKind::DoubleBass => "violin",
+        other => other.id(),
+    }
+}
+
 /// The index is the preset's physical order, including reentrant and paired tunings.
 pub fn headstock_route(kind: InstrumentKind, index: usize) -> HeadstockRoute {
+    let resolved = match kind {
+        InstrumentKind::UkuleleSoprano | InstrumentKind::UkuleleBaritone => {
+            InstrumentKind::UkuleleConcert
+        }
+        InstrumentKind::Viola | InstrumentKind::Cello | InstrumentKind::DoubleBass => {
+            InstrumentKind::Violin
+        }
+        other => other,
+    };
     drawings()
-        .get(&kind)
+        .get(&resolved)
         .and_then(|rows| rows.get(index))
         .cloned()
         .unwrap_or_default()

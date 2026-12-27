@@ -65,6 +65,10 @@ pub struct Tuning {
     pub targets: Vec<TuningTarget>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub courses: Vec<StringCourse>,
+    /// Optional instrument identifier for custom tunings so they retain the
+    /// right headstock visual and detection profile instead of falling back to Chromatic.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instrument_id: Option<String>,
 }
 
 impl Tuning {
@@ -78,9 +82,22 @@ impl Tuning {
             name: name.into(),
             targets,
             courses: Vec::new(),
+            instrument_id: None,
         };
         tuning.validate()?;
         Ok(tuning)
+    }
+
+    pub fn with_instrument(mut self, instrument_id: impl Into<String>) -> Result<Self> {
+        let id = instrument_id.into();
+        if id.trim().is_empty() || id.chars().count() > 80 {
+            return Err(TunerError::InvalidTuning(
+                "instrument_id must have 1..=80 characters".into(),
+            ));
+        }
+        self.instrument_id = Some(id);
+        self.validate()?;
+        Ok(self)
     }
 
     pub fn with_courses(mut self, courses: Vec<StringCourse>) -> Result<Self> {
@@ -96,6 +113,13 @@ impl Tuning {
                     "{field} must have 1..=200 characters"
                 )));
             }
+        }
+        if let Some(instrument_id) = &self.instrument_id
+            && (instrument_id.trim().is_empty() || instrument_id.chars().count() > 80)
+        {
+            return Err(TunerError::InvalidTuning(
+                "instrument_id must have 1..=80 characters".into(),
+            ));
         }
         if self.targets.is_empty() || self.targets.len() > 32 {
             return Err(TunerError::InvalidTuning(

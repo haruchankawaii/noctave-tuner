@@ -3,7 +3,7 @@
 param(
     [string]$AndroidSdkPath,
     [string]$AndroidNdkPath,
-    [ValidateSet('Debug', 'Release')]
+    [ValidateSet('Debug', 'Release', 'ReleaseDev')]
     [string]$Configuration = 'Debug',
     [switch]$ValidateOnly
 )
@@ -72,7 +72,7 @@ if ($Configuration -eq 'Release' -and
 
 # Set environment only for this script and its child processes, then restore it.
 # SDK cache and the development keystore stay inside the ignored project tools.
-$noctaveEnvironmentNames = @('ANDROID_HOME', 'ANDROID_SDK_ROOT', 'ANDROID_NDK_ROOT', 'ANDROID_USER_HOME', 'JAVA_HOME', 'PATH', 'CARGO_NET_OFFLINE')
+$noctaveEnvironmentNames = @('ANDROID_HOME', 'ANDROID_SDK_ROOT', 'ANDROID_NDK_ROOT', 'ANDROID_USER_HOME', 'JAVA_HOME', 'PATH', 'CARGO_NET_OFFLINE', 'CARGO_APK_RELEASE_KEYSTORE', 'CARGO_APK_RELEASE_KEYSTORE_PASSWORD')
 $noctavePreviousEnvironment = @{}
 foreach ($name in $noctaveEnvironmentNames) {
     $noctavePreviousEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
@@ -111,14 +111,22 @@ try {
     }
     $env:CARGO_NET_OFFLINE = 'true'
     $noctaveBuildArguments = @('apk', 'build', '--package', 'noctave-app', '--lib', '--target', $noctaveTarget)
-    if ($Configuration -eq 'Release') {
+    if ($Configuration -eq 'Release' -or $Configuration -eq 'ReleaseDev') {
         $noctaveBuildArguments += '--release'
+    }
+    if ($Configuration -eq 'ReleaseDev') {
+        $devKeystore = Join-Path $env:ANDROID_USER_HOME 'debug.keystore'
+        if (-not (Test-Path -LiteralPath $devKeystore)) {
+            throw "Local debug keystore missing at $devKeystore. Run a Debug build once or create it first."
+        }
+        $env:CARGO_APK_RELEASE_KEYSTORE = $devKeystore
+        $env:CARGO_APK_RELEASE_KEYSTORE_PASSWORD = 'android'
     }
     & $noctaveCargoApk @noctaveBuildArguments
     if ($LASTEXITCODE -ne 0) {
         throw "Android build failed with exit code $LASTEXITCODE."
     }
-    $noctaveProfile = if ($Configuration -eq 'Release') { 'release' } else { 'debug' }
+    $noctaveProfile = if ($Configuration -eq 'Release' -or $Configuration -eq 'ReleaseDev') { 'release' } else { 'debug' }
     $noctaveTargetRoot = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $noctaveProjectRoot 'target' }
     $noctaveApks = @(Get-ChildItem -LiteralPath (Join-Path $noctaveTargetRoot "$noctaveProfile/apk") -Filter '*.apk' -Recurse |
         Where-Object { $_.Name -notmatch '-unaligned\.apk$' })

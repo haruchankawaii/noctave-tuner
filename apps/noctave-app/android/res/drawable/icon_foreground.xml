@@ -1,3 +1,28 @@
-<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
-    <path android:strokeColor="#B1F77A" android:strokeWidth="7" android:strokeLineCap="round" android:pathData="M34,72 L34,36 L74,72 L74,36" />
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Subtle tuning ring halo -->
+    <path
+        android:pathData="M54,24 A30,30 0 1,1 53.99,24 Z"
+        android:strokeColor="#222631"
+        android:strokeWidth="2.4" />
+    <!-- Crafted Noctave tuning fork mark in crisp white + emerald center tick -->
+    <path
+        android:pathData="M41,34 V51 C41,58.5 46.8,64 54,64 C61.2,64 67,58.5 67,51 V34 M54,64 V77"
+        android:strokeColor="#F5F7FA"
+        android:strokeWidth="5.2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <path
+        android:pathData="M54,32 V49"
+        android:strokeColor="#2EE58B"
+        android:strokeWidth="3.6"
+        android:strokeLineCap="round" />
+    <path
+        android:pathData="M48,77 H60"
+        android:strokeColor="#8E96A6"
+        android:strokeWidth="4.2"
+        android:strokeLineCap="round" />
 </vector>

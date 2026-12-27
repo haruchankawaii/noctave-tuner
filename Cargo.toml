@@ -19,6 +19,7 @@ default-members = ["apps/noctave-app", "apps/noctave-cli"]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.92"
+publish = false
 authors = ["haruchankawaii"]
 
 [workspace.dependencies]

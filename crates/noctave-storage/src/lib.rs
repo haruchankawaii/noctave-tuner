@@ -21,6 +21,7 @@ use thiserror::Error;
 
 pub const SCHEMA_VERSION: u32 = 1;
 const RECENT_INSTRUMENT_LIMIT: usize = 12;
+const HISTORY_ENTRY_LIMIT: usize = 200;
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +46,8 @@ pub struct Settings {
     pub keep_screen_awake: bool,
     pub reduced_motion: bool,
     pub large_text: bool,
+    pub strobe_enabled: bool,
+    pub onboarding_completed: bool,
 }
 
 impl Default for Settings {
@@ -60,6 +63,8 @@ impl Default for Settings {
             keep_screen_awake: true,
             reduced_motion: false,
             large_text: false,
+            strobe_enabled: false,
+            onboarding_completed: false,
         }
     }
 }
@@ -197,6 +202,27 @@ impl AppData {
         }
         Ok(())
     }
+
+    /// Record a completed tuning summary while capping retention so local storage
+    /// cannot grow unboundedly over months of daily use.
+    pub fn record_history(&mut self, entry: TuningHistoryEntry) -> Result<(), StorageError> {
+        validate_reference(entry.reference_hz)?;
+        if entry.instrument_id.trim().is_empty()
+            || entry.tuning_id.trim().is_empty()
+            || entry.total_targets == 0
+            || entry.tuned_targets > entry.total_targets
+        {
+            return Err(StorageError::InvalidData(
+                "invalid tuning history entry".into(),
+            ));
+        }
+        self.history.push(entry);
+        if self.history.len() > HISTORY_ENTRY_LIMIT {
+            let excess = self.history.len() - HISTORY_ENTRY_LIMIT;
+            self.history.drain(..excess);
+        }
+        Ok(())
+    }
 }
 
 fn unique_ids<'a>(ids: impl Iterator<Item = &'a str>, kind: &str) -> Result<(), StorageError> {
@@ -296,16 +322,18 @@ impl JsonStore {
         fs::create_dir_all(parent).map_err(|source| self.io_error(parent.to_owned(), source))?;
         let lock_path = self.companion_path(".lock")?;
         let lock_file = OpenOptions::new()
+            .read(true)
             .write(true)
-            .create_new(true)
+            .create(true)
+            .truncate(false)
             .open(&lock_path)
-            .map_err(|source| {
-                if source.kind() == io::ErrorKind::AlreadyExists {
-                    StorageError::Busy(lock_path.clone())
-                } else {
-                    self.io_error(lock_path.clone(), source)
-                }
-            })?;
+            .map_err(|source| self.io_error(lock_path.clone(), source))?;
+        // OS-managed advisory lock prevents concurrent writers while releasing
+        // automatically if the process is terminated by Android OOM or power loss.
+        lock_file.try_lock().map_err(|error| match error {
+            fs::TryLockError::WouldBlock => StorageError::Busy(lock_path.clone()),
+            fs::TryLockError::Error(source) => self.io_error(lock_path.clone(), source),
+        })?;
         let _lock = LockFile {
             path: lock_path,
             file: Some(lock_file),
@@ -347,6 +375,17 @@ impl JsonStore {
             .and_then(|directory| directory.sync_all())
             .map_err(|source| self.io_error(parent.to_owned(), source))?;
         Ok(())
+    }
+
+    /// Preserve an unreadable or incompatible data file under a timestamped
+    /// backup name so the user can recover without clearing all Android app data.
+    pub fn backup_and_reset(&self, timestamp_ms: u64) -> Result<Option<PathBuf>, StorageError> {
+        if !self.path.exists() {
+            return Ok(None);
+        }
+        let backup = self.companion_path(&format!(".corrupt.{timestamp_ms}.json"))?;
+        fs::rename(&self.path, &backup).map_err(|source| self.io_error(backup.clone(), source))?;
+        Ok(Some(backup))
     }
 
     fn companion_path(&self, suffix: &str) -> Result<PathBuf, StorageError> {
@@ -566,16 +605,59 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_writer_lock_is_honored() {
+    fn concurrent_writer_lock_is_honored_and_stale_lock_recovers() {
         let directory = TestDirectory::new();
         let store = directory.store();
         let lock_path = store.companion_path(".lock").expect("lock path");
-        fs::write(&lock_path, b"active writer").expect("reserve lock");
+        let held = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .expect("create lock");
+        held.try_lock().expect("hold active lock");
         assert!(matches!(
             store.save(&AppData::default()),
             Err(StorageError::Busy(_))
         ));
         assert!(!store.path().exists());
+        // Dropping the handle simulates a process exit / Android OOM kill leaving
+        // the file behind without an OS lock; subsequent saves must recover cleanly.
+        drop(held);
+        assert!(lock_path.exists());
+        store
+            .save(&AppData::default())
+            .expect("stale lock recovers");
+        assert!(store.path().exists());
+    }
+
+    #[test]
+    fn corrupt_file_can_be_backed_up_and_reset_and_history_is_bounded() {
+        let directory = TestDirectory::new();
+        let store = directory.store();
+        fs::write(store.path(), b"{corrupt").expect("corrupt fixture");
+        let backup = store
+            .backup_and_reset(12_345)
+            .expect("backup succeeds")
+            .expect("backup path returned");
+        assert_eq!(fs::read(&backup).expect("backup preserved"), b"{corrupt");
+        let mut data = AppData::default();
+        for index in 0..(HISTORY_ENTRY_LIMIT + 25) {
+            data.record_history(TuningHistoryEntry {
+                timestamp_unix_ms: index as u64,
+                instrument_id: "electric-guitar-6".into(),
+                tuning_id: "electric-guitar-6-e-standard".into(),
+                reference_hz: 440.0,
+                tuned_targets: 6,
+                total_targets: 6,
+                notes: String::new(),
+            })
+            .expect("valid history entry");
+        }
+        assert_eq!(data.history.len(), HISTORY_ENTRY_LIMIT);
+        assert_eq!(data.history[0].timestamp_unix_ms, 25);
+        store.save(&data).expect("fresh save after recovery");
     }
 
     #[test]

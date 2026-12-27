@@ -161,3 +161,111 @@ fn detector_trait_supports_replacing_algorithms() {
         1.0,
     );
 }
+
+#[test]
+fn nylon_low_e_with_a_dominant_fourth_harmonic_retains_its_fundamental() {
+    for sample_rate in [16_000, 48_000] {
+        for fundamental_amplitude in [0.04_f32, 0.06, 0.1] {
+            for start_seconds in [0.02_f32, 0.16, 0.6] {
+                let frequency = 82.406_89;
+                let signal: Vec<f32> = (0..(sample_rate as f32 * 0.128) as usize)
+                    .map(|index| {
+                        let time = start_seconds + index as f32 / sample_rate as f32;
+                        let phase = TAU * frequency * time;
+                        (-time * 1.5).exp()
+                            * (fundamental_amplitude * phase.sin()
+                                + 0.02 * (phase * 2.0 + 0.3).sin()
+                                + 0.015 * (phase * 3.0 + 0.7).sin()
+                                + 0.7 * (phase * 4.0 + 0.1).sin())
+                    })
+                    .collect();
+                let estimate =
+                    detected(YinDetector::new(45.0, 1400.0).detect(&signal, sample_rate));
+                assert_cents_accuracy(estimate, frequency, 3.0);
+            }
+        }
+    }
+}
+
+#[test]
+fn decaying_high_e_does_not_invent_a_lower_octave_or_low_e() {
+    for sample_rate in [16_000, 48_000] {
+        for start_seconds in [0.0_f32, 0.02, 0.16, 0.35] {
+            for decay in [1.5_f32, 5.0] {
+                for cents in [-12.0_f32, 0.0, 12.0] {
+                    let frequency = 329.627_56 * (cents / 1200.0).exp2();
+                    for harmonics in [false, true] {
+                        let signal: Vec<f32> = (0..(sample_rate as f32 * 0.128) as usize)
+                            .map(|index| {
+                                let time = start_seconds + index as f32 / sample_rate as f32;
+                                let phase = TAU * frequency * time;
+                                let envelope = (time / 0.004).min(1.0) * (-time * decay).exp();
+                                // Every component is a harmonic of E4; no lower
+                                // string fundamental is present to recover.
+                                let upper_partials = if harmonics {
+                                    0.18 * (phase * 2.0 + 0.3).sin()
+                                        + 0.12 * (phase * 3.0 + 0.7).sin()
+                                } else {
+                                    0.0
+                                };
+                                envelope * (0.6 * phase.sin() + upper_partials)
+                            })
+                            .collect();
+                        let estimate =
+                            detected(YinDetector::new(45.0, 1400.0).detect(&signal, sample_rate));
+                        assert_cents_accuracy(estimate, frequency, 3.0);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn pure_short_periods_do_not_gain_subharmonics_from_sample_grid_error() {
+    let sample_rate = 16_000;
+    let mut detector = YinDetector::new(45.0, 1400.0);
+    // At this phone analysis rate, high notes have only 11–40 samples per
+    // period. A longer multiple can fall much closer to an integer sample.
+    for frequency in (400..=1400).step_by(17) {
+        let frequency = frequency as f32;
+        for phase_offset in [0.1_f32, 0.7, 1.4] {
+            let signal: Vec<f32> = (0..2048)
+                .map(|index| {
+                    let time = index as f32 / sample_rate as f32;
+                    0.6 * (-time * 2.0).exp() * (TAU * frequency * time + phase_offset).sin()
+                })
+                .collect();
+            let estimate = detected(detector.detect(&signal, sample_rate));
+            assert_cents_accuracy(estimate, frequency, 3.0);
+        }
+    }
+}
+
+#[test]
+fn electric_high_e_with_inharmonic_bridge_resonance_locks_onto_e4_not_plus_200c() {
+    let sample_rate = 24_000;
+    let e4 = 329.627_56_f32;
+    let resonance = e4 * (200.0_f32 / 1200.0).exp2(); // +200 cents inharmonic partial
+    let mut detector = YinDetector::new(55.0, 1400.0);
+    detector.set_confidence_threshold(0.83);
+    // True E4 fundamental + harmonics mixed with a strong +200c metallic resonance
+    let signal: Vec<f32> = (0..1920)
+        .map(|i| {
+            let t = i as f32 / sample_rate as f32;
+            let p = TAU * e4 * t;
+            0.55 * p.sin()
+                + 0.35 * (p * 2.0).sin()
+                + 0.20 * (p * 3.0).sin()
+                + 0.24 * (TAU * resonance * t).sin()
+        })
+        .collect();
+    let estimate = detected(detector.detect(&signal, sample_rate));
+    let cents = 1200.0 * (estimate.frequency_hz / e4).log2();
+    assert!(
+        cents.abs() < 15.0,
+        "must lock onto E4 (329.63 Hz), not +200c resonance; got {:.2} Hz ({:+.1}c)",
+        estimate.frequency_hz,
+        cents
+    );
+}

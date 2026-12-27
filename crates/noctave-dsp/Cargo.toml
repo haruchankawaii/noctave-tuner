@@ -3,4 +3,5 @@ name = "noctave-dsp"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+publish.workspace = true
 description = "Allocation-free preprocessing and pitch smoothing for Noctave Tuner"

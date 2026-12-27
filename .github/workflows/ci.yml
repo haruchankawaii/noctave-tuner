@@ -25,7 +25,7 @@ jobs:
       matrix:
         os: [ubuntu-24.04, windows-latest]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -43,46 +43,69 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Unit and synthetic audio tests
         run: cargo test --locked --workspace --all-targets
+      - name: Headless UI preview and interaction checks
+        run: cargo run --locked -p noctave-app --example preview
+
+  supply-chain:
+    name: Dependency security and license audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories licenses bans sources
 
   android:
-    name: Android debug APK
+    name: Android App Bundle (arm64-v8a + armeabi-v7a)
     runs-on: ubuntu-24.04
-    timeout-minutes: 50
+    timeout-minutes: 55
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android
-      - uses: actions/setup-java@v6
+          targets: aarch64-linux-android, armv7-linux-androideabi
+      - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
-      - uses: android-actions/setup-android@v4
+      - uses: android-actions/setup-android@v3
         with:
           cmdline-tools-version: '11076708'
-          packages: 'platform-tools platforms;android-35 build-tools;35.0.0 ndk;30.0.16248370'
+          packages: 'platform-tools platforms;android-36 build-tools;36.0.0 ndk;30.0.16248370'
           log-accepted-android-sdk-licenses: false
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: android-arm64
-      - name: Install APK packager
-        run: cargo install cargo-apk --version 0.10.0 --locked
-      - name: Build debug APK
+          shared-key: android-aab
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+      - name: Compile native Rust shared libraries
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/30.0.16248370
+          ANDROID_NDK_ROOT: ${{ env.ANDROID_HOME }}/ndk/30.0.16248370
+          ANDROID_PLATFORM: android-36
+        run: |
+          cargo fetch --locked --target aarch64-linux-android --target armv7-linux-androideabi
+          cargo ndk --platform 28 -t arm64-v8a -t armeabi-v7a -o apps/android/app/src/main/jniLibs build --release --locked --package noctave-app --lib
+      - name: Verify 16 KB ELF page alignment (arm64-v8a)
+        run: |
+          so="apps/android/app/src/main/jniLibs/arm64-v8a/libnoctave_app.so"
+          test -f "$so"
+          llvm_readelf="$ANDROID_HOME/ndk/30.0.16248370/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          "$llvm_readelf" -l "$so" | grep LOAD
+          "$llvm_readelf" -l "$so" | awk '/LOAD/ { if ($NF != "0x4000" && $NF != "0x10000") exit 1 }'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+      - name: Bundle Android AAB
         env:
           ANDROID_NDK_ROOT: ${{ env.ANDROID_HOME }}/ndk/30.0.16248370
-          ANDROID_USER_HOME: ${{ github.workspace }}/.tools/Android/user
         run: |
-          cargo fetch --locked --target aarch64-linux-android
-          CARGO_NET_OFFLINE=true cargo apk build --package noctave-app --lib --target aarch64-linux-android
-      - name: Verify package signature and manifest
-        run: |
-          apk=$(find target/debug/apk -name 'noctave-tuner.apk' -print -quit)
-          test -n "$apk"
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify "$apk"
-          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$apk"
-      - uses: actions/upload-artifact@v7
+          cd apps/android
+          gradle :app:bundleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
         with:
-          name: noctave-tuner-android-debug-arm64
-          path: target/debug/apk/**/noctave-tuner.apk
+          name: noctave-tuner-android-debug-aab
+          path: apps/android/app/build/outputs/bundle/debug/*.aab
           if-no-files-found: error
           retention-days: 14

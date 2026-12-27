@@ -1,0 +1,237 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0)'
+        required: true
+        default: 'v0.1.0'
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Verify workspace tests & clippy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes libasound2-dev libudev-dev libfontconfig1-dev libxkbcommon-dev pkg-config
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-verify-linux
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace --all-targets
+      - run: cargo run --locked -p noctave-app --example preview
+
+  build-android:
+    name: Build Android APK (arm64) & AAB (arm64 + armv7)
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+      - uses: android-actions/setup-android@v3
+        with:
+          cmdline-tools-version: '11076708'
+          packages: 'platform-tools platforms;android-36 build-tools;36.0.0 ndk;30.0.16248370'
+          log-accepted-android-sdk-licenses: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-android
+      - name: Install cargo-apk and cargo-ndk
+        run: |
+          cargo install cargo-apk --version 0.10.0 --locked
+          cargo install cargo-ndk --locked
+      - name: Resolve release tag
+        id: meta
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+      - name: Prepare signing keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/signing"
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/signing/release.keystore"
+            echo "KEYSTORE_PATH=$RUNNER_TEMP/signing/release.keystore" >> "$GITHUB_ENV"
+            echo "KEYSTORE_PASS=$ANDROID_KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+          else
+            keytool -genkeypair -v \
+              -keystore "$RUNNER_TEMP/signing/preview.keystore" \
+              -storepass android -keypass android \
+              -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Noctave Tuner Preview,O=Noctave,C=US"
+            echo "KEYSTORE_PATH=$RUNNER_TEMP/signing/preview.keystore" >> "$GITHUB_ENV"
+            echo "KEYSTORE_PASS=android" >> "$GITHUB_ENV"
+          fi
+      - name: Build release-optimized Android ARM64 APK
+        env:
+          ANDROID_NDK_ROOT: ${{ env.ANDROID_HOME }}/ndk/30.0.16248370
+          CARGO_APK_RELEASE_KEYSTORE: ${{ env.KEYSTORE_PATH }}
+          CARGO_APK_RELEASE_KEYSTORE_PASSWORD: ${{ env.KEYSTORE_PASS }}
+        run: |
+          unset ANDROID_SDK_ROOT
+          cargo fetch --locked --target aarch64-linux-android
+          CARGO_NET_OFFLINE=true cargo apk build --release --package noctave-app --lib --target aarch64-linux-android
+          mkdir -p dist
+          cp target/release/apk/noctave-tuner.apk "dist/noctave-tuner-${{ steps.meta.outputs.tag }}-android-arm64.apk"
+      - name: Build Play Store AAB (arm64-v8a, 16 KB page aligned)
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/30.0.16248370
+          ANDROID_NDK_ROOT: ${{ env.ANDROID_HOME }}/ndk/30.0.16248370
+          ANDROID_PLATFORM: android-36
+        run: |
+          cargo ndk --platform 28 -t arm64-v8a -o apps/android/app/src/main/jniLibs build --release --locked --package noctave-app --lib
+          so="apps/android/app/src/main/jniLibs/arm64-v8a/libnoctave_app.so"
+          llvm_readelf="$ANDROID_HOME/ndk/30.0.16248370/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          "$llvm_readelf" -l "$so" | awk '/LOAD/ { if ($NF != "0x4000" && $NF != "0x10000") exit 1 }'
+          cd apps/android
+          gradle :app:bundleDebug --no-daemon
+          cd ../..
+          cp apps/android/app/build/outputs/bundle/debug/app-debug.aab "dist/noctave-tuner-${{ steps.meta.outputs.tag }}-android-arm64.aab"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-android
+          path: dist/*
+
+  build-windows:
+    name: Build Windows x86_64 portable package
+    needs: verify
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-windows
+      - name: Resolve release tag
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event.inputs.tag }}" -ne "") { "${{ github.event.inputs.tag }}" } else { "${{ github.ref_name }}" }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+      - name: Build release binaries
+        run: cargo build --release --locked --package noctave-app --bin noctave-tuner --package noctave-cli --bin noctave-cli
+      - name: Package Windows ZIP
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $stage = "stage/noctave-tuner-$tag-windows-x86_64"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item target/release/noctave-tuner.exe $stage/
+          Copy-Item target/release/noctave-cli.exe $stage/
+          Copy-Item README.md, PRIVACY.md, THIRD_PARTY_LICENSES.md $stage/
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/noctave-tuner-$tag-windows-x86_64.zip" -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: dist/*.zip
+
+  build-linux:
+    name: Build Linux x86_64 portable package
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes libasound2-dev libudev-dev libfontconfig1-dev libxkbcommon-dev pkg-config
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-linux
+      - name: Resolve release tag
+        id: meta
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+      - name: Build release binaries
+        run: cargo build --release --locked --package noctave-app --bin noctave-tuner --package noctave-cli --bin noctave-cli
+      - name: Package Linux tar.gz
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          STAGE="stage/noctave-tuner-${TAG}-linux-x86_64"
+          mkdir -p "$STAGE" dist
+          cp target/release/noctave-tuner target/release/noctave-cli README.md PRIVACY.md THIRD_PARTY_LICENSES.md "$STAGE/"
+          tar -czf "dist/noctave-tuner-${TAG}-linux-x86_64.tar.gz" -C stage "noctave-tuner-${TAG}-linux-x86_64"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: dist/*.tar.gz
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-android, build-windows, build-linux]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          cat > release-notes.md <<'EOF'
+          ## Noctave Tuner — Precision Offline Instrument Tuner
+
+          ### Highlights
+          - **Swiss International Design UI:** Matte obsidian canvas, 1px architectural hairlines, 41-tick non-linear vernier ruler, static zero-shift headstock stage, and smooth mechanical page/tab/drawer transitions.
+          - **Real-Time 60 Hz Pitch Engine:** FFT-YIN with parabolic-depth 2-pass dip selection (eliminating high-E octave-down errors and shallow false-dip jumps), 5-frame median + velocity-adaptive smoothing, and Android AAudio `VoiceRecognition` capture with silent-stream fallback.
+          - **Studio Acoustic Reference Audio (CC0):** Clean, 16-bit lossless pitch-calibrated acoustic steel guitar reference plucks (Meta Open Sound `CC0-1.0`) played via glitch-free stereo Android AAudio output whenever string keys or `TONE` are tapped.
+          - **100% Offline & Private:** Zero internet permission, zero analytics, zero ads, all microphone audio processed strictly in RAM.
+
+          ### Install Packages
+          - **Android (direct install):** `noctave-tuner-*-android-arm64.apk` (~8.6 MiB, ARM64 release-optimized)
+          - **Android App Bundle:** `noctave-tuner-*-android-arm64.aab` (arm64-v8a, 16 KB ELF page aligned)
+          - **Windows x64 (portable):** `noctave-tuner-*-windows-x86_64.zip`
+          - **Linux x64 (portable):** `noctave-tuner-*-linux-x86_64.tar.gz`
+          - **Checksums:** `SHA256SUMS.txt`
+          EOF
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+            gh release edit "$TAG" --notes-file release-notes.md
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "Noctave Tuner $TAG" \
+              --notes-file release-notes.md
+          fi

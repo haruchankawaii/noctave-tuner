@@ -1,38 +1,47 @@
-# Privacy and local data
+# Privacy Policy — Noctave Tuner
 
-This document describes **Noctave Tuner 0.1.0, the development build**, as implemented in this repository. It should be reviewed against the final signed application before a store release.
+**Effective date:** Pre-release (`0.1.0` candidate). Review and publish at a stable public HTTPS URL before submitting to Google Play Console.
 
-## Microphone use
+## Summary
 
-Noctave uses microphone input to estimate the pitch of one played note at a time. Audio samples travel through short in-memory buffers to the Rust detector on the same device. The application does not create microphone recordings, save raw samples, upload audio, or send it to an online pitch service.
+Noctave Tuner is a 100% offline instrument tuner. Microphone audio is analyzed in real time in memory on your device and is **never recorded, saved to storage, or sent to any server**. The application requires **no account**, declares **no `INTERNET` permission**, and includes **no advertising, analytics, telemetry, or cloud-sync SDKs**.
 
-Listening begins when the user starts tuning. The application stops capture when tuning is paused, the Tuner screen is left, the application closes, or the Android activity enters a background lifecycle state. Android requests `RECORD_AUDIO`; permission denial does not enable an alternate online capture path. Real-device lifecycle and permission validation remain part of release testing.
+## Microphone access (`RECORD_AUDIO`)
 
-## Saved information
+- Noctave uses the device microphone strictly to estimate the fundamental pitch of one played note at a time.
+- Audio samples pass through a bounded in-memory ring buffer into the local Rust DSP and YIN pitch engine and are immediately overwritten. Raw audio is never persisted to disk or transmitted over any network.
+- On Android, Noctave requests `RECORD_AUDIO` at runtime via the system permission dialog. Permission denial does not activate any fallback or network path. If denied permanently, Noctave offers a shortcut to Android App Settings so you can decide whether to grant access.
+- Listening stops automatically whenever you pause the microphone, switch away from the Tuner or Setup Workbench screens, close the app, or move the app into the background. Returning from the background requires an explicit resume action.
+- Reference tone playback and optional in-tune chimes synthesize audio locally offline and briefly mute microphone pitch analysis during playback.
 
-No account is required. The application has no advertising, analytics, cloud-sync, or purchase SDK in this development build. It does not require internet access for tuning after installation.
+## Data stored locally on your device
 
-The generated Android debug APK was inspected: it declares microphone permission and no `INTERNET` permission. This packaging check does not replace real-phone microphone and lifecycle testing.
+All stored data remains strictly private on your device inside a single validated JSON file:
 
-Local JSON may contain:
+- **Preferences:** A4 reference frequency, in-tune cents tolerance, sharp/flat naming, guided progression, strobe strip toggle, keep-screen-awake preference, haptic/chime feedback, reduced motion, large pitch readout, and onboarding completion flag.
+- **Custom tunings & lists:** User-created tuning names, target notes, optional instrument mapping, favorites, and recent selections.
+- **Instrument profiles:** Optional instrument names, scale length, string gauges, setup notes, and intonation/stability summary entries.
+- **Session summaries:** Bounded to the most recent **200** completed tuning session timestamps and counts (never raw audio).
 
-- Reference frequency, naming, tolerance, and other preferences.
-- Custom tuning names and target notes, favorites, and recent selections.
-- Instrument names, tuning/reference selections, and profile metadata supplied by the user.
-- Tuning-session timestamps and completion counts, plus setup/stability results associated with the active instrument profile.
+### Storage locations and backup protection
 
-Live audio buffers are transient. Saved summaries contain metadata rather than recorded sound. The user chooses what to put in profile names or notes; those values remain in the local data file.
+- **Android:** Private application files directory (`settings.json`). `android:allowBackup="false"` and explicit `data_extraction_rules.xml` disable Android Auto Backup and cloud backup extraction so local settings and custom profile notes are not copied to cloud backup providers by default.
+- **Windows:** `%LOCALAPPDATA%\NoctaveTuner\settings.json`.
+- **Linux / other desktop:** `$XDG_DATA_HOME/NoctaveTuner/settings.json` (or `$HOME/.local/share/NoctaveTuner/settings.json`). `NOCTAVE_DATA_DIR` may override the desktop path using an absolute path only.
 
-## Storage locations and control
+### User control and deletion
 
-- Windows: `%LOCALAPPDATA%\NoctaveTuner\settings.json`.
-- Android: `settings.json` inside the application's private files directory.
-- Other desktop platforms: `$XDG_DATA_HOME/NoctaveTuner/settings.json`, or `$HOME/.local/share/NoctaveTuner/settings.json` when `XDG_DATA_HOME` is absent.
+- **Clear tuning history:** Open **Settings → Privacy & Local Data → Clear history** to erase stored session summaries immediately.
+- **Delete custom tunings or profiles:** Delete individual entries directly inside **Tunings** or **Setup**.
+- **Delete all local data:** Use Android **App info → Storage & cache → Clear storage**, or remove `settings.json` on desktop while the app is closed.
+- **Corrupt-file recovery:** Writes use OS advisory file locks, temporary-file sync, and atomic same-directory replacement. If a local file is ever corrupted or from an unsupported future schema, Noctave preserves the original file and offers a **Backup & reset** action instead of silently discarding your data.
 
-`NOCTAVE_DATA_DIR` can override the desktop directory for development, using an absolute path. The application does not silently choose the repository or current directory when a valid data path is unavailable.
+## Permissions declared on Android
 
-To reset desktop data, close the application and remove its `settings.json` file. Removing that file resets saved preferences, custom presets, profiles, favorites, and history. Android's app-storage controls can clear the same local data. Operating-system or user-managed backups may include these files; Noctave itself does not provide cloud backup or synchronization.
+- `android.permission.RECORD_AUDIO` — Real-time local pitch detection only.
+- `android.hardware.microphone` (`required="true"`) — Hardware capability declaration for Play Store filtering.
+- No `INTERNET`, `VIBRATE`, `ACCESS_NETWORK_STATE`, location, contacts, or storage permissions are requested (in-tune tactile confirmation uses Android's built-in `View.performHapticFeedback`).
 
-Writes use a versioned schema, validation, an exclusive writer lock, and temporary-file replacement. Corrupt or newer-schema data is preserved and reported instead of overwritten. A stale lock after a terminated write needs recovery only after ensuring no application process is active.
+## Contact & hosted URL
 
-Building the application and installing development dependencies may download tools or packages. Those development activities are separate from microphone processing in the running application. Any future billing, advertising, crash reporting, or synchronization integration must be documented here before release.
+Before publishing on Google Play, host this policy at a public HTTPS URL (for example via GitHub Pages or your developer website), add that exact URL to Google Play Console → **App content → Privacy policy**, and update `PRIVACY_POLICY_URL` in `apps/noctave-app/src/lib.rs` to point to that hosted page.

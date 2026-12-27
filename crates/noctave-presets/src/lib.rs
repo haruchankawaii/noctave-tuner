@@ -89,10 +89,10 @@ fn courses(kind: InstrumentKind, slug: &str, name: &str, pairs: &[[i16; 2]]) -> 
                 .enumerate()
                 .map(|(string, midi)| {
                     let label = if pair[0] != pair[1] {
-                        if string == 0 {
-                            format!("{course} · bass")
+                        if *midi == pair[0].max(pair[1]) {
+                            format!("{course} · oct")
                         } else {
-                            format!("{course} · octave")
+                            format!("{course} · main")
                         }
                     } else {
                         format!("{course} · {}", string + 1)
@@ -238,17 +238,19 @@ pub fn built_in_presets() -> Vec<Preset> {
     }
     out.push(preset(ClassicalGuitar, "e-standard", "E Standard", &guitar));
     out.push(preset(ClassicalGuitar, "drop-d", "Drop D", &drop_d));
+    // Standard 12-string acoustic physical nut order places the thin octave
+    // string on the bass (upper) side of courses 6 through 3.
     out.push(courses(
         Guitar12,
         "e-standard",
         "E Standard · 6 courses",
-        &[[40, 52], [45, 57], [50, 62], [55, 67], [59, 59], [64, 64]],
+        &[[52, 40], [57, 45], [62, 50], [67, 55], [59, 59], [64, 64]],
     ));
     out.push(courses(
         Guitar12,
         "drop-d",
         "Drop D · 6 courses",
-        &[[38, 50], [45, 57], [50, 62], [55, 67], [59, 59], [64, 64]],
+        &[[50, 38], [57, 45], [62, 50], [67, 55], [59, 59], [64, 64]],
     ));
 
     let bass4 = [28, 33, 38, 43];
@@ -354,7 +356,7 @@ mod tests {
                 .iter()
                 .map(|target| target.midi_note)
                 .collect::<Vec<_>>(),
-            [40, 52]
+            [52, 40]
         );
         assert_eq!(
             preset.tuning.courses[4]

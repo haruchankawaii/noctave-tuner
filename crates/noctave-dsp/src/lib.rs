@@ -106,9 +106,10 @@ pub fn hann_window(samples: &mut [f32]) {
     }
 }
 
-/// Five-reading rolling median followed by exponential smoothing in logarithmic
-/// frequency space. This suppresses a lone octave error without hiding a real
-/// sustained note change. No heap allocation occurs during updates.
+/// Five-reading rolling median followed by velocity-adaptive exponential
+/// smoothing in logarithmic frequency space. At 60 Hz updates, a 5-frame median
+/// (83 ms) eliminates harmonic/beat blips while velocity-adaptive EMA tracks
+/// rapid peg turns immediately and holds steady without jitter on sustained notes.
 #[derive(Debug, Clone)]
 pub struct FrequencySmoother {
     values: [f32; 5],
@@ -119,7 +120,7 @@ pub struct FrequencySmoother {
 }
 
 impl FrequencySmoother {
-    /// `alpha` is the fraction of each new median reading to use (`0..=1`).
+    /// `alpha` is the moderate-motion fraction of each new median reading (`0..=1`).
     pub fn new(alpha: f32) -> Self {
         Self {
             values: [0.0; 5],
@@ -128,7 +129,7 @@ impl FrequencySmoother {
             alpha: if alpha.is_finite() {
                 alpha.clamp(0.0, 1.0)
             } else {
-                0.45
+                0.24
             },
             smoothed_log: None,
         }
@@ -150,12 +151,25 @@ impl FrequencySmoother {
             sorted[self.length / 2]
         };
         let log_frequency = match self.smoothed_log {
-            // Once most recent readings agree on a different note, jump instead
-            // of drifting through unrelated notes between strings.
-            Some(previous) if (median - previous).abs() < 0.25 => {
-                previous + self.alpha * (median - previous)
+            Some(previous) => {
+                let delta_cents = ((median - previous) * 1200.0).abs();
+                if delta_cents >= 35.0 {
+                    // Jump immediately to a new note or rapid large shift.
+                    median
+                } else {
+                    // Fast when actively turning a tuning peg; calm and
+                    // rock-steady when letting a string sustain near pitch.
+                    let adaptive_alpha = if delta_cents >= 10.0 {
+                        self.alpha.max(0.48)
+                    } else if delta_cents >= 3.0 {
+                        self.alpha.clamp(0.18, 0.30)
+                    } else {
+                        self.alpha.min(0.12)
+                    };
+                    previous + adaptive_alpha * (median - previous)
+                }
             }
-            _ => median,
+            None => median,
         };
         self.smoothed_log = Some(log_frequency);
         Some(log_frequency.exp2())
@@ -170,7 +184,7 @@ impl FrequencySmoother {
 
 impl Default for FrequencySmoother {
     fn default() -> Self {
-        Self::new(0.45)
+        Self::new(0.24)
     }
 }
 

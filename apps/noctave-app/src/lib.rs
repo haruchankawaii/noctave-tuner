@@ -5,11 +5,11 @@ mod worker;
 use noctave_instruments::InstrumentKind;
 use noctave_presets::{built_in_presets, custom_tuning};
 use noctave_pro::{
-    InstrumentProfile, PitchMeasurement, SetupEntry, StabilityEntry, StringMeasurement,
-    StrobeTracker, analyze_stability, calculate_tension, compare_intonation,
-    scale_inches_to_metres,
+    InstrumentProfile, IntonationAction, PitchMeasurement, SetupEntry, StabilityEntry,
+    StringMeasurement, StrobeTracker, analyze_stability, calculate_tension, compare_intonation,
+    scale_inches_to_metres, unit_weight_lb_per_in_to_kg_per_m,
 };
-use noctave_storage::{AppData, JsonStore, TuningHistoryEntry};
+use noctave_storage::{AppData, JsonStore, StorageError, TuningHistoryEntry};
 use noctave_tuner_core::{
     NoteNaming, ReferencePitch, SessionConfig, StringState, TunerStatus, Tuning,
 };
@@ -27,7 +27,10 @@ use std::{
 use worker::{Command, Config, Snapshot, Worker};
 
 slint::include_modules!();
-pub use headstock::headstock_route;
+pub use headstock::{headstock_route, headstock_visual_id};
+
+const PRIVACY_POLICY_URL: &str =
+    "https://github.com/haruchankawaii/noctave-tuner/blob/main/PRIVACY.md";
 
 #[derive(Clone)]
 struct Choice {
@@ -36,6 +39,32 @@ struct Choice {
     kind: InstrumentKind,
     tuning: Option<Tuning>,
     custom: bool,
+}
+
+#[derive(Default)]
+struct RenderCache {
+    initialized: bool,
+    locked_target: i32,
+    listening: bool,
+    signal_level: f32,
+    source: String,
+    idle_note: String,
+    note: String,
+    has_pitch: bool,
+    in_tune: bool,
+    cents: f32,
+    cents_text: String,
+    frequency: String,
+    target_frequency: String,
+    deviation_warning: String,
+    status: &'static str,
+    // Target model cache key: skip all per-string String formatting at 60 Hz when unchanged
+    target_choice_id: String,
+    target_reference_bits: u64,
+    target_prefer_flats: bool,
+    target_locked: Option<usize>,
+    target_active: Option<usize>,
+    target_states: Vec<StringState>,
 }
 
 struct AppState {
@@ -51,12 +80,17 @@ struct AppState {
     baseline_id: Option<String>,
     recorded_complete: bool,
     active_profile: Option<String>,
+    last_snapshot: Snapshot,
+    render_cache: RefCell<RenderCache>,
+    user_paused: bool,
+    permission_attempts: u8,
 }
 
 impl AppState {
     fn choice(&self) -> &Choice {
         &self.choices[self.selected]
     }
+
     fn config(&self) -> anyhow::Result<Config> {
         let reference = ReferencePitch::new(self.data.settings.reference_hz as f32)?;
         let profile = self.choice().kind.profile();
@@ -89,6 +123,7 @@ impl AppState {
             smoothing: profile.smoothing_factor,
         })
     }
+
     fn configure(&mut self) -> anyhow::Result<()> {
         self.locked_target = None;
         self.revision += 1;
@@ -97,9 +132,19 @@ impl AppState {
         self.baseline = None;
         self.baseline_id = None;
         self.active_profile = None;
+        self.last_snapshot = Snapshot::default();
         self.commands.send(Command::Configure(self.config()?))?;
         Ok(())
     }
+
+    /// Re-apply settings without detaching the currently loaded instrument profile.
+    fn reconfigure_settings(&mut self) -> anyhow::Result<()> {
+        self.revision += 1;
+        self.recorded_complete = false;
+        self.commands.send(Command::Configure(self.config()?))?;
+        Ok(())
+    }
+
     fn select_target(&mut self, target: Option<usize>) -> anyhow::Result<()> {
         if let Some(index) = target {
             anyhow::ensure!(
@@ -117,6 +162,7 @@ impl AppState {
         self.locked_target = target;
         Ok(())
     }
+
     fn save(&self) -> anyhow::Result<()> {
         self.store
             .as_ref()
@@ -127,6 +173,75 @@ impl AppState {
             })?
             .save(&self.data)?;
         Ok(())
+    }
+
+    fn save_async_history(&self) {
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        let snapshot = self.data.clone();
+        std::thread::spawn(move || {
+            if let Err(error) = store.save(&snapshot) {
+                tracing::warn!(%error, "Background history save failed");
+            }
+        });
+    }
+}
+
+fn kind_from_id(id: &str) -> Option<InstrumentKind> {
+    InstrumentKind::ALL
+        .iter()
+        .copied()
+        .find(|kind| kind.id() == id)
+}
+
+fn infer_custom_kind(tuning: &Tuning) -> InstrumentKind {
+    if let Some(id) = tuning.instrument_id.as_deref()
+        && let Some(kind) = kind_from_id(id)
+    {
+        return kind;
+    }
+    let lowest = tuning
+        .targets
+        .iter()
+        .map(|t| t.midi_note)
+        .min()
+        .unwrap_or(40);
+    match tuning.targets.len() {
+        6 => InstrumentKind::ElectricGuitar6,
+        7 => InstrumentKind::ElectricGuitar7,
+        8 => InstrumentKind::ElectricGuitar8,
+        9 => InstrumentKind::ElectricGuitar9,
+        4 if lowest <= 36 => InstrumentKind::Bass4,
+        5 if lowest <= 36 => InstrumentKind::Bass5,
+        4 if lowest >= 52 => InstrumentKind::UkuleleConcert,
+        _ => InstrumentKind::Chromatic,
+    }
+}
+
+fn category_for(choice: &Choice) -> &'static str {
+    if choice.custom {
+        return "Custom";
+    }
+    match choice.kind {
+        InstrumentKind::ElectricGuitar6
+        | InstrumentKind::ElectricGuitar7
+        | InstrumentKind::ElectricGuitar8
+        | InstrumentKind::ElectricGuitar9
+        | InstrumentKind::AcousticGuitar
+        | InstrumentKind::ClassicalGuitar
+        | InstrumentKind::Guitar12 => "Guitar",
+        InstrumentKind::Bass4 | InstrumentKind::Bass5 | InstrumentKind::Bass6 => "Bass",
+        InstrumentKind::UkuleleSoprano
+        | InstrumentKind::UkuleleConcert
+        | InstrumentKind::UkuleleTenor
+        | InstrumentKind::UkuleleBaritone => "Ukulele",
+        InstrumentKind::Violin
+        | InstrumentKind::Viola
+        | InstrumentKind::Cello
+        | InstrumentKind::DoubleBass => "Strings",
+        InstrumentKind::Mandolin | InstrumentKind::Banjo => "Folk",
+        InstrumentKind::Chromatic => "Other",
     }
 }
 
@@ -148,7 +263,7 @@ fn choices(data: &AppData) -> Vec<Choice> {
     items.extend(data.custom_tunings.iter().map(|tuning| Choice {
         id: tuning.id.clone(),
         name: format!("Custom · {}", tuning.name),
-        kind: InstrumentKind::Chromatic,
+        kind: infer_custom_kind(tuning),
         tuning: Some(tuning.clone()),
         custom: true,
     }));
@@ -158,16 +273,112 @@ fn choices(data: &AppData) -> Vec<Choice> {
 fn strings_model(values: Vec<SharedString>) -> ModelRc<SharedString> {
     Rc::new(VecModel::from(values)).into()
 }
+
 fn timestamp() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
 }
 
+fn short_instrument_name(kind: InstrumentKind) -> &'static str {
+    match kind {
+        InstrumentKind::ElectricGuitar6 => "Electric 6",
+        InstrumentKind::ElectricGuitar7 => "Electric 7",
+        InstrumentKind::ElectricGuitar8 => "Electric 8",
+        InstrumentKind::ElectricGuitar9 => "Electric 9",
+        InstrumentKind::AcousticGuitar => "Acoustic",
+        InstrumentKind::ClassicalGuitar => "Classical",
+        InstrumentKind::Guitar12 => "12-String",
+        InstrumentKind::Bass4 => "Bass 4",
+        InstrumentKind::Bass5 => "Bass 5",
+        InstrumentKind::Bass6 => "Bass 6",
+        InstrumentKind::UkuleleSoprano => "Uke Soprano",
+        InstrumentKind::UkuleleConcert => "Uke Concert",
+        InstrumentKind::UkuleleTenor => "Uke Tenor",
+        InstrumentKind::UkuleleBaritone => "Uke Baritone",
+        InstrumentKind::Violin => "Violin",
+        InstrumentKind::Viola => "Viola",
+        InstrumentKind::Cello => "Cello",
+        InstrumentKind::DoubleBass => "Double Bass",
+        InstrumentKind::Mandolin => "Mandolin",
+        InstrumentKind::Banjo => "Banjo",
+        InstrumentKind::Chromatic => "Chromatic",
+    }
+}
+
+fn build_preset_rows(state: &AppState, query: &str, category: Option<&str>) -> ModelRc<PresetRow> {
+    let query = query.to_lowercase();
+    let naming = if state.data.settings.prefer_flats {
+        NoteNaming::Flats
+    } else {
+        NoteNaming::Sharps
+    };
+    let mut rows = state
+        .choices
+        .iter()
+        .enumerate()
+        .filter(|(_, choice)| {
+            let matches_query = query.is_empty() || choice.name.to_lowercase().contains(&query);
+            if !matches_query {
+                return false;
+            }
+            match category {
+                None | Some("All") => true,
+                Some("Favorites") => state.data.favorites.contains(&choice.id),
+                Some("Custom") => choice.custom,
+                Some("Other") => {
+                    matches!(category_for(choice), "Strings" | "Folk" | "Other") || choice.custom
+                }
+                Some(cat) => category_for(choice) == cat,
+            }
+        })
+        .map(|(index, choice)| {
+            let favorite = state.data.favorites.contains(&choice.id);
+            let recent = state.data.recent_instruments.contains(&choice.id);
+            let notes = choice.tuning.as_ref().map_or("All notes".into(), |tuning| {
+                tuning
+                    .targets
+                    .iter()
+                    .filter_map(|t| t.note().ok())
+                    .map(|note| note.name(naming))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            });
+            let tuning_title = choice
+                .tuning
+                .as_ref()
+                .map_or("Chromatic", |t| t.name.as_str());
+            let instrument = if choice.custom {
+                "Custom"
+            } else {
+                short_instrument_name(choice.kind)
+            };
+            (
+                favorite,
+                recent,
+                PresetRow {
+                    title: tuning_title.into(),
+                    instrument: instrument.into(),
+                    subtitle: notes.into(),
+                    category: category_for(choice).into(),
+                    favorite,
+                    index: index as i32,
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+    rows.sort_by_key(|(favorite, recent, _)| (!favorite, !recent));
+    Rc::new(VecModel::from(
+        rows.into_iter().map(|(_, _, row)| row).collect::<Vec<_>>(),
+    ))
+    .into()
+}
+
 fn refresh_library(ui: &MainWindow, state: &AppState) {
-    ui.set_paired_strings(state.choice().kind.uses_courses());
+    let choice = state.choice();
+    ui.set_paired_strings(choice.kind.uses_courses());
     ui.set_guitar_mode(matches!(
-        state.choice().kind,
+        choice.kind,
         InstrumentKind::ElectricGuitar6
             | InstrumentKind::ElectricGuitar7
             | InstrumentKind::ElectricGuitar8
@@ -177,172 +388,272 @@ fn refresh_library(ui: &MainWindow, state: &AppState) {
             | InstrumentKind::Guitar12
     ));
     ui.set_bass_mode(matches!(
-        state.choice().kind,
+        choice.kind,
         InstrumentKind::Bass4 | InstrumentKind::Bass5 | InstrumentKind::Bass6
     ));
-    ui.set_instrument_visual(state.choice().kind.id().into());
-    ui.set_instrument_title(state.choice().kind.name().into());
+    ui.set_instrument_visual(headstock_visual_id(choice.kind).into());
+    ui.set_instrument_title(short_instrument_name(choice.kind).into());
     ui.set_tuning_title(
-        state
-            .choice()
+        choice
             .tuning
             .as_ref()
             .map_or("Chromatic", |tuning| tuning.name.as_str())
             .into(),
     );
+    ui.set_current_is_favorite(state.data.favorites.contains(&choice.id));
+    ui.set_current_is_custom(choice.custom);
     ui.set_preset_names(strings_model(
         state
             .choices
             .iter()
-            .map(|choice| choice.name.clone().into())
+            .map(|item| item.name.clone().into())
             .collect(),
     ));
     ui.set_selected_preset(state.selected as i32);
-    let query = ui.get_search().to_lowercase();
-    let mut rows = state
-        .choices
-        .iter()
-        .enumerate()
-        .filter(|(_, choice)| choice.name.to_lowercase().contains(&query))
-        .map(|(index, choice)| {
-            let favorite = state.data.favorites.contains(&choice.id);
-            let recent = state.data.recent_instruments.contains(&choice.id);
-            let notes = choice.tuning.as_ref().map_or("All notes".into(), |tuning| {
-                tuning
-                    .targets
-                    .iter()
-                    .filter_map(|t| t.note().ok())
-                    .map(|note| note.name(NoteNaming::Sharps))
-                    .collect::<Vec<_>>()
-                    .join("  ")
-            });
-            (
-                favorite,
-                recent,
-                PresetRow {
-                    title: format!("{}{}", if favorite { "★ " } else { "" }, choice.name).into(),
-                    subtitle: notes.into(),
-                    index: index as i32,
-                },
-            )
-        })
-        .collect::<Vec<_>>();
-    rows.sort_by_key(|(favorite, recent, _)| (!favorite, !recent));
-    ui.set_library(
-        Rc::new(VecModel::from(
-            rows.into_iter().map(|(_, _, row)| row).collect::<Vec<_>>(),
-        ))
-        .into(),
-    );
+    ui.set_history_count(state.data.history.len() as i32);
+
+    let lib_query = ui.get_search().to_string();
+    let category = ui.get_library_category().to_string();
+    ui.set_library(build_preset_rows(state, &lib_query, Some(&category)));
+
+    let drawer_query = ui.get_drawer_search().to_string();
+    ui.set_drawer_library(build_preset_rows(state, &drawer_query, None));
+
     profiles::refresh(ui, state);
 }
 
+fn sync_settings_ui(ui: &MainWindow, data: &AppData) {
+    let s = &data.settings;
+    ui.set_reference_input(s.reference_hz.to_string().into());
+    ui.set_reference_label(format!("{} Hz", s.reference_hz).into());
+    ui.set_tolerance_input(s.sensitivity_cents.to_string().into());
+    ui.set_prefer_flats(s.prefer_flats);
+    ui.set_auto_advance(s.auto_advance);
+    ui.set_strobe(s.strobe_enabled);
+    ui.set_keep_screen_awake(s.keep_screen_awake);
+    ui.set_haptic_feedback(s.haptic_feedback);
+    ui.set_sound_feedback(s.sound_feedback);
+    ui.set_reduced_motion(s.reduced_motion);
+    ui.set_large_text(s.large_text);
+    ui.set_history_count(data.history.len() as i32);
+}
+
 fn render(ui: &MainWindow, state: &AppState, snapshot: &Snapshot) {
-    ui.set_locked_target(state.locked_target.map_or(-1, |index| index as i32));
+    let mut cache = state.render_cache.borrow_mut();
+    let force = !cache.initialized;
+    let locked_i32 = state.locked_target.map_or(-1, |index| index as i32);
+    if force || cache.locked_target != locked_i32 {
+        ui.set_locked_target(locked_i32);
+        cache.locked_target = locked_i32;
+    }
     let naming = if state.data.settings.prefer_flats {
         NoteNaming::Flats
     } else {
         NoteNaming::Sharps
     };
     let reading = snapshot.reading;
-    ui.set_listening(snapshot.running);
-    ui.set_source(snapshot.source.clone().into());
-    ui.set_note(
-        reading
-            .and_then(|r| r.note)
-            .map_or("—".into(), |note| note.name(naming).into()),
-    );
-    ui.set_has_pitch(reading.is_some_and(|r| r.frequency_hz.is_some()));
-    ui.set_in_tune(reading.is_some_and(|r| r.status == TunerStatus::InTune));
-    ui.set_cents(reading.and_then(|r| r.cents).unwrap_or(0.0));
-    ui.set_cents_text(
-        reading
-            .and_then(|r| r.cents)
-            .map_or("READY TO TUNE".into(), |cents| {
-                if reading.is_some_and(|r| r.status == TunerStatus::InTune) {
-                    "✓  IN TUNE".into()
-                } else {
-                    format!("{cents:+.1} ¢").into()
-                }
-            }),
-    );
-    ui.set_frequency(
-        reading
-            .and_then(|r| r.frequency_hz)
-            .map_or("— Hz".into(), |hz| format!("{hz:.2} Hz").into()),
-    );
-    ui.set_status(
-        reading
-            .map_or("Play one string and let it ring", |r| r.status.message())
-            .into(),
-    );
+    if force || cache.listening != snapshot.running {
+        ui.set_listening(snapshot.running);
+        cache.listening = snapshot.running;
+    }
+    if force
+        || (snapshot.signal_level - cache.signal_level).abs() >= 0.004
+        || (snapshot.signal_level == 0.0 && cache.signal_level != 0.0)
+    {
+        ui.set_signal_level(snapshot.signal_level);
+        cache.signal_level = snapshot.signal_level;
+    }
+    if force || cache.source != snapshot.source {
+        ui.set_source(snapshot.source.clone().into());
+        cache.source.clone_from(&snapshot.source);
+    }
+
     let reference =
         ReferencePitch::new(state.data.settings.reference_hz as f32).unwrap_or_default();
-    let rows = state.choice().tuning.as_ref().map_or(Vec::new(), |tuning| {
-        tuning
-            .targets
-            .iter()
-            .enumerate()
-            .map(|(index, target)| {
-                let string_state = snapshot
-                    .states
-                    .get(index)
-                    .copied()
-                    .unwrap_or(StringState::Untouched);
-                let active = state.locked_target == Some(index)
-                    || reading.is_some_and(|r| r.target_index == Some(index));
-                TargetRow {
-                    note: target
-                        .note()
-                        .map_or("?".into(), |note| note.name(naming))
-                        .into(),
-                    number: target.label.clone().into(),
-                    label: format!(
-                        "{} · {}",
-                        target.label,
-                        target.note().map_or("?".into(), |note| note.name(naming))
-                    )
-                    .into(),
-                    frequency: format!(
-                        "{:.2} Hz",
-                        target.frequency(reference).unwrap_or(target.frequency_hz)
-                    )
-                    .into(),
-                    state: match string_state {
-                        StringState::Tuned => "✓",
-                        StringState::Flat => "Tune up",
-                        StringState::Sharp => "Tune down",
-                        StringState::Active => "Listening",
-                        StringState::Untouched => "—",
-                    }
-                    .into(),
-                    active,
-                    tuned: string_state == StringState::Tuned,
-                    route: headstock_route(state.choice().kind, index),
-                }
-            })
-            .collect::<Vec<_>>()
-    });
-    let tuned = rows.iter().filter(|r| r.tuned).count();
-    ui.set_session_summary(if rows.is_empty() {
-        "Chromatic mode".into()
-    } else {
-        format!("{} / {} strings tuned", tuned, rows.len()).into()
-    });
-    // Keep the repeated string controls alive while microphone snapshots arrive.
-    // Replacing the model during a held touch cancels its eventual tap callback.
-    let current = ui.get_targets();
-    if let Some(existing) = current.as_any().downcast_ref::<VecModel<TargetRow>>()
-        && existing.row_count() == rows.len()
-    {
-        for (index, row) in rows.into_iter().enumerate() {
-            if existing.row_data(index).as_ref() != Some(&row) {
-                existing.set_row_data(index, row);
-            }
-        }
-    } else {
-        ui.set_targets(Rc::new(VecModel::from(rows)).into());
+
+    // Idle target hint: locked string -> active target -> first string -> A4
+    let idle_note = state
+        .choice()
+        .tuning
+        .as_ref()
+        .and_then(|tuning| {
+            let index = state
+                .locked_target
+                .or_else(|| reading.and_then(|r| r.target_index))
+                .unwrap_or(0);
+            tuning.targets.get(index).and_then(|t| t.note().ok())
+        })
+        .map_or_else(|| "A4".to_owned(), |note| note.name(naming));
+    if force || cache.idle_note != idle_note {
+        ui.set_idle_target_note(idle_note.as_str().into());
+        cache.idle_note = idle_note;
     }
+
+    let has_pitch = reading.is_some_and(|r| r.frequency_hz.is_some());
+    let in_tune = reading.is_some_and(|r| r.status == TunerStatus::InTune);
+    let cents = reading.and_then(|r| r.cents).unwrap_or(0.0);
+
+    let note_str = reading
+        .and_then(|r| r.note)
+        .map_or_else(String::new, |note| note.name(naming));
+    if force || cache.note != note_str {
+        ui.set_note(note_str.as_str().into());
+        cache.note = note_str;
+    }
+    let pitch_toggled = force || cache.has_pitch != has_pitch;
+    if pitch_toggled {
+        ui.set_has_pitch(has_pitch);
+        cache.has_pitch = has_pitch;
+    }
+    if force || cache.in_tune != in_tune {
+        ui.set_in_tune(in_tune);
+        cache.in_tune = in_tune;
+    }
+    if pitch_toggled || (cents - cache.cents).abs() >= 0.03 {
+        ui.set_cents(cents);
+        cache.cents = cents;
+    }
+    let cents_text = reading
+        .and_then(|r| r.cents)
+        .map_or_else(String::new, |c| format!("{c:+.1}¢"));
+    if force || cache.cents_text != cents_text {
+        ui.set_cents_text(cents_text.as_str().into());
+        cache.cents_text = cents_text;
+    }
+    let freq_text = reading
+        .and_then(|r| r.frequency_hz)
+        .map_or_else(String::new, |hz| format!("{hz:.2} Hz"));
+    if force || cache.frequency != freq_text {
+        ui.set_frequency(freq_text.as_str().into());
+        cache.frequency = freq_text;
+    }
+    let target_freq_text = reading
+        .and_then(|r| r.target_frequency_hz)
+        .map_or_else(String::new, |hz| format!("{hz:.2} Hz"));
+    if force || cache.target_frequency != target_freq_text {
+        ui.set_target_frequency(target_freq_text.as_str().into());
+        cache.target_frequency = target_freq_text;
+    }
+    let deviation_warning = if has_pitch && cents > 100.0 {
+        let semis = (cents / 100.0).round() as i32;
+        format!("+{semis} semitone(s) sharp · loosen string to avoid snapping")
+    } else if has_pitch && cents < -100.0 {
+        let semis = (-cents / 100.0).round() as i32;
+        format!("-{semis} semitone(s) flat · tighten string")
+    } else {
+        String::new()
+    };
+    if force || cache.deviation_warning != deviation_warning {
+        ui.set_deviation_warning(deviation_warning.as_str().into());
+        cache.deviation_warning = deviation_warning;
+    }
+    let status = reading.map_or("Pluck a string", |r| r.status.message());
+    if force || cache.status != status {
+        ui.set_status(status.into());
+        cache.status = status;
+    }
+
+    // Only rebuild string TargetRows when preset, reference, active string, or states change.
+    let active_target = reading.and_then(|r| r.target_index);
+    let ref_bits = state.data.settings.reference_hz.to_bits();
+    let targets_changed = force
+        || cache.target_choice_id != state.choice().id
+        || cache.target_reference_bits != ref_bits
+        || cache.target_prefer_flats != state.data.settings.prefer_flats
+        || cache.target_locked != state.locked_target
+        || cache.target_active != active_target
+        || cache.target_states != snapshot.states;
+    if targets_changed {
+        cache.target_choice_id.clone_from(&state.choice().id);
+        cache.target_reference_bits = ref_bits;
+        cache.target_prefer_flats = state.data.settings.prefer_flats;
+        cache.target_locked = state.locked_target;
+        cache.target_active = active_target;
+        cache.target_states.clone_from(&snapshot.states);
+
+        let rows = state.choice().tuning.as_ref().map_or(Vec::new(), |tuning| {
+            tuning
+                .targets
+                .iter()
+                .enumerate()
+                .map(|(index, target)| {
+                    let string_state = snapshot
+                        .states
+                        .get(index)
+                        .copied()
+                        .unwrap_or(StringState::Untouched);
+                    let active = state.locked_target == Some(index) || active_target == Some(index);
+                    TargetRow {
+                        note: target
+                            .note()
+                            .map_or("?".into(), |note| note.name(naming))
+                            .into(),
+                        number: compact_target_number(&target.label).into(),
+                        label: format!(
+                            "{} · {}",
+                            target.label,
+                            target.note().map_or("?".into(), |note| note.name(naming))
+                        )
+                        .into(),
+                        frequency: format!(
+                            "{:.2} Hz",
+                            target.frequency(reference).unwrap_or(target.frequency_hz)
+                        )
+                        .into(),
+                        state: match string_state {
+                            StringState::Tuned => "✓",
+                            StringState::Flat => "Tune up",
+                            StringState::Sharp => "Tune down",
+                            StringState::Active => "Listening",
+                            StringState::Untouched => "",
+                        }
+                        .into(),
+                        active,
+                        tuned: string_state == StringState::Tuned,
+                        route: headstock_route(state.choice().kind, index),
+                    }
+                })
+                .collect::<Vec<_>>()
+        });
+        let tuned = rows.iter().filter(|r| r.tuned).count();
+        ui.set_session_summary(if rows.is_empty() {
+            "Chromatic".into()
+        } else {
+            format!("{tuned} / {} tuned", rows.len()).into()
+        });
+
+        // Update target rows in-place so live 60 Hz refreshes never cancel a held touch.
+        let current = ui.get_targets();
+        if let Some(existing) = current.as_any().downcast_ref::<VecModel<TargetRow>>()
+            && existing.row_count() == rows.len()
+        {
+            for (index, row) in rows.into_iter().enumerate() {
+                if existing.row_data(index).as_ref() != Some(&row) {
+                    existing.set_row_data(index, row);
+                }
+            }
+        } else {
+            ui.set_targets(Rc::new(VecModel::from(rows)).into());
+        }
+    }
+    cache.initialized = true;
+}
+
+/// Formats paired-course labels (e.g. `"6 · oct"`, `"6 · main"`, `"2 · 1"`)
+/// into crisp 2-character button keys (`"6o"`, `"6m"`, `"2a"`) so dense 12-string
+/// layouts stay legible without clipping while full labels remain accessible.
+pub fn compact_target_number(label: &str) -> String {
+    if let Some((course, suffix)) = label.split_once(" · ") {
+        let short = match suffix {
+            "oct" => "o",
+            "main" => "m",
+            "1" => "a",
+            "2" => "b",
+            other => other,
+        };
+        return format!("{course}{short}");
+    }
+    label.to_string()
 }
 
 fn latest_measurement(
@@ -408,6 +719,23 @@ fn report(ui: &MainWindow, action: impl FnOnce() -> anyhow::Result<&'static str>
     });
 }
 
+fn active_reference_frequency(state: &AppState) -> f32 {
+    let reference =
+        ReferencePitch::new(state.data.settings.reference_hz as f32).unwrap_or_default();
+    if let Some(tuning) = &state.choice().tuning {
+        let index = state
+            .locked_target
+            .or_else(|| state.last_snapshot.reading.and_then(|r| r.target_index))
+            .unwrap_or(0);
+        if let Some(target) = tuning.targets.get(index)
+            && let Ok(hz) = target.frequency(reference)
+        {
+            return hz;
+        }
+    }
+    reference.hz()
+}
+
 pub fn run() -> anyhow::Result<()> {
     run_with_capture_gate(Arc::new(AtomicBool::new(true)))
 }
@@ -417,21 +745,32 @@ fn run_with_capture_gate(capture_gate: Arc<AtomicBool>) -> anyhow::Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .try_init();
     let ui = MainWindow::new()?;
-    let (store, data, load_message) = match noctave_platform::data_path().and_then(|path| {
-        JsonStore::new(path).map_err(|_| noctave_platform::PlatformError::NoDataDirectory)
-    }) {
-        Ok(store) => match store.load() {
-            Ok(data) => (Some(store), data, String::new()),
-            Err(error) => (Some(store), AppData::default(), error.to_string()),
-        },
-        Err(error) => (None, AppData::default(), error.to_string()),
-    };
+    let (store, data, load_message, storage_corrupt) =
+        match noctave_platform::data_path().and_then(|path| {
+            JsonStore::new(path).map_err(|_| noctave_platform::PlatformError::NoDataDirectory)
+        }) {
+            Ok(store) => match store.load() {
+                Ok(data) => (Some(store), data, String::new(), false),
+                Err(error) => {
+                    let corrupt = matches!(
+                        error,
+                        StorageError::Corrupt { .. }
+                            | StorageError::InvalidData(_)
+                            | StorageError::UnsupportedSchema { .. }
+                    );
+                    (Some(store), AppData::default(), error.to_string(), corrupt)
+                }
+            },
+            Err(error) => (None, AppData::default(), error.to_string(), false),
+        };
     let all = choices(&data);
     let selected = data
         .recent_instruments
         .first()
         .and_then(|id| all.iter().position(|c| &c.id == id))
         .unwrap_or(1);
+    let onboarding_needed = !data.settings.onboarding_completed && !storage_corrupt;
+    let mic_allowed = noctave_platform::microphone_allowed().unwrap_or(false);
     let (dummy, _) = std::sync::mpsc::channel();
     let mut initial = AppState {
         data,
@@ -446,37 +785,67 @@ fn run_with_capture_gate(capture_gate: Arc<AtomicBool>) -> anyhow::Result<()> {
         baseline_id: None,
         recorded_complete: false,
         active_profile: None,
+        last_snapshot: Snapshot::default(),
+        render_cache: RefCell::new(RenderCache::default()),
+        user_paused: false,
+        permission_attempts: 0,
     };
     let worker = Worker::start(initial.config()?, capture_gate.clone());
     initial.commands = worker.commands.clone();
+
+    // Auto-start listening when returning to Tuner with permission already granted.
+    if !onboarding_needed && mic_allowed {
+        capture_gate.store(true, Ordering::Release);
+        let _ = initial.commands.send(Command::Listen(true));
+        noctave_platform::set_keep_screen_awake(initial.data.settings.keep_screen_awake);
+    }
+
     let state = Rc::new(RefCell::new(initial));
     let shared = worker.snapshot.clone();
+    let pending_permission = Rc::new(RefCell::new(None::<Instant>));
+
     ui.set_message(load_message.into());
+    ui.set_storage_corrupt(storage_corrupt);
+    ui.set_mic_allowed(mic_allowed);
+    ui.set_onboarding_open(onboarding_needed);
     {
         let state = state.borrow();
-        ui.set_reference_input(state.data.settings.reference_hz.to_string().into());
-        ui.set_reference_label(format!("A4 · {} Hz", state.data.settings.reference_hz).into());
-        ui.set_tolerance_input(state.data.settings.sensitivity_cents.to_string().into());
-        ui.set_prefer_flats(state.data.settings.prefer_flats);
-        ui.set_auto_advance(state.data.settings.auto_advance);
+        sync_settings_ui(&ui, &state.data);
         refresh_library(&ui, &state);
         render(&ui, &state, &Snapshot::default());
     }
 
     {
         let weak = ui.as_weak();
+        let state = state.clone();
         let commands = worker.commands.clone();
         let capture_gate = capture_gate.clone();
+        let pending_permission = pending_permission.clone();
         ui.on_toggle_listening(move || {
             if let Some(ui) = weak.upgrade() {
                 report(&ui, || {
-                    if !ui.get_listening() && !noctave_platform::microphone_allowed()? {
+                    let allowed = noctave_platform::microphone_allowed()?;
+                    ui.set_mic_allowed(allowed);
+                    if !ui.get_listening() && !allowed {
+                        let mut state = state.borrow_mut();
+                        state.permission_attempts = state.permission_attempts.saturating_add(1);
+                        if state.permission_attempts >= 2 {
+                            ui.set_mic_permanently_denied(true);
+                        }
                         noctave_platform::request_microphone()?;
-                        return Ok("Allow microphone access, then tap Start tuning.");
+                        *pending_permission.borrow_mut() = Some(Instant::now());
+                        return Ok("Allow microphone access to begin tuning automatically.");
                     }
                     let listen = !ui.get_listening();
+                    let mut state = state.borrow_mut();
+                    state.user_paused = !listen;
                     if listen {
                         capture_gate.store(true, Ordering::Release);
+                        noctave_platform::set_keep_screen_awake(
+                            state.data.settings.keep_screen_awake,
+                        );
+                    } else {
+                        noctave_platform::set_keep_screen_awake(false);
                     }
                     commands.send(Command::Listen(listen))?;
                     Ok("")
@@ -486,37 +855,54 @@ fn run_with_capture_gate(capture_gate: Arc<AtomicBool>) -> anyhow::Result<()> {
     }
     {
         let weak = ui.as_weak();
-        let commands = worker.commands.clone();
-        ui.on_navigate(move |page| {
+        ui.on_open_app_settings(move || {
             if let Some(ui) = weak.upgrade() {
-                ui.set_page(page);
-                if page != 0 {
-                    let _ = commands.send(Command::Listen(false));
-                    ui.set_listening(false);
-                    ui.set_has_pitch(false);
-                }
+                report(&ui, || {
+                    noctave_platform::open_app_settings()?;
+                    Ok("Enable Microphone permission in Android Settings, then return.")
+                });
             }
         });
     }
     {
         let weak = ui.as_weak();
-        ui.on_short_vertical_flick(move |delta_y, x, y, page| {
-            let weak = weak.clone();
-            Timer::single_shot(Duration::ZERO, move || {
-                if let Some(ui) = weak.upgrade()
-                    && ui.get_page() == page
-                    && ui.get_can_scroll_gesture()
-                {
-                    ui.window()
-                        .dispatch_event(slint::platform::WindowEvent::PointerScrolled {
-                            position: slint::LogicalPosition::new(x, y),
-                            delta_x: 0.0,
-                            delta_y,
-                        });
-                    ui.window()
-                        .dispatch_event(slint::platform::WindowEvent::PointerExited);
+        ui.on_open_privacy_url(move || {
+            if let Some(ui) = weak.upgrade() {
+                report(&ui, || {
+                    noctave_platform::open_url(PRIVACY_POLICY_URL)?;
+                    Ok("")
+                });
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        let commands = worker.commands.clone();
+        let capture_gate = capture_gate.clone();
+        ui.on_navigate(move |page| {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_page(page);
+                ui.set_calibration_open(false);
+                let state = state.borrow();
+                if page == 0 {
+                    let allowed = noctave_platform::microphone_allowed().unwrap_or(false);
+                    ui.set_mic_allowed(allowed);
+                    if allowed && !state.user_paused {
+                        capture_gate.store(true, Ordering::Release);
+                        let _ = commands.send(Command::Listen(true));
+                        noctave_platform::set_keep_screen_awake(
+                            state.data.settings.keep_screen_awake,
+                        );
+                    }
+                } else if page != 2 {
+                    // Stop capture when browsing Tunings or Settings; Setup allows explicit capture.
+                    let _ = commands.send(Command::Listen(false));
+                    noctave_platform::set_keep_screen_awake(false);
+                    ui.set_listening(false);
+                    ui.set_has_pitch(false);
                 }
-            });
+            }
         });
     }
     {
@@ -531,8 +917,6 @@ fn run_with_capture_gate(capture_gate: Arc<AtomicBool>) -> anyhow::Result<()> {
                         "Unknown tuning preset"
                     );
                     state.selected = index as usize;
-                    state.open = None;
-                    state.baseline = None;
                     let id = state.choice().id.clone();
                     state.data.mark_recent(&id)?;
                     state.configure()?;
@@ -551,20 +935,42 @@ fn run_with_capture_gate(capture_gate: Arc<AtomicBool>) -> anyhow::Result<()> {
             if let Some(ui) = weak.upgrade() {
                 report(&ui, || {
                     let mut state = state.borrow_mut();
-                    state.select_target(if index < 0 {
+                    let target = if index < 0 {
                         None
                     } else {
                         Some(index as usize)
-                    })?;
-                    render(
-                        &ui,
-                        &state,
-                        &Snapshot {
-                            running: ui.get_listening(),
-                            source: ui.get_source().to_string(),
-                            ..Snapshot::default()
-                        },
-                    );
+                    };
+                    state.select_target(target)?;
+                    // Play the real open-source guitar reference pluck when a string key is tapped.
+                    if target.is_some() {
+                        let hz = active_reference_frequency(&state);
+                        if let Ok(duration) = noctave_audio::play_reference_tone_async(hz) {
+                            let _ = state.commands.send(Command::MuteUntil(
+                                Instant::now() + duration.min(Duration::from_millis(850)),
+                            ));
+                        }
+                    }
+                    let mut preserved = state.last_snapshot.clone();
+                    preserved.running = ui.get_listening();
+                    preserved.reading = None;
+                    render(&ui, &state, &preserved);
+                    Ok("")
+                });
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_play_reference_tone(move || {
+            if let Some(ui) = weak.upgrade() {
+                report(&ui, || {
+                    let state = state.borrow();
+                    let hz = active_reference_frequency(&state);
+                    let duration = noctave_audio::play_reference_tone_async(hz)?;
+                    let _ = state.commands.send(Command::MuteUntil(
+                        Instant::now() + duration + Duration::from_millis(160),
+                    ));
                     Ok("")
                 });
             }
@@ -577,7 +983,18 @@ fn run_with_capture_gate(capture_gate: Arc<AtomicBool>) -> anyhow::Result<()> {
             let mut state = state.borrow_mut();
             state.recorded_complete = false;
             state.revision += 1;
+            state.last_snapshot.states.fill(StringState::Untouched);
             let _ = commands.send(Command::Reset(state.revision));
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_select_category(move |category| {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_library_category(category);
+                refresh_library(&ui, &state.borrow());
+            }
         });
     }
     {
@@ -592,32 +1009,90 @@ fn run_with_capture_gate(capture_gate: Arc<AtomicBool>) -> anyhow::Result<()> {
     {
         let weak = ui.as_weak();
         let state = state.clone();
-        ui.on_save_custom(move |name, notes| {
+        ui.on_search_drawer(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                refresh_library(&ui, &state.borrow());
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_edit_current_custom(move || {
+            if let Some(ui) = weak.upgrade() {
+                let state = state.borrow();
+                let choice = state.choice();
+                if choice.custom
+                    && let Some(tuning) = &choice.tuning
+                {
+                    let naming = if state.data.settings.prefer_flats {
+                        NoteNaming::Flats
+                    } else {
+                        NoteNaming::Sharps
+                    };
+                    ui.set_custom_name(tuning.name.clone().into());
+                    ui.set_custom_notes(
+                        tuning
+                            .targets
+                            .iter()
+                            .filter_map(|t| t.note().ok())
+                            .map(|n| n.name(naming))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                            .into(),
+                    );
+                    ui.set_custom_instrument(choice.kind.id().into());
+                    ui.set_custom_editing_existing(true);
+                    ui.set_custom_editor_open(true);
+                }
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_save_custom(move |name, notes, instrument_id| {
             if let Some(ui) = weak.upgrade() {
                 report(&ui, || {
                     let mut state = state.borrow_mut();
-                    let id = format!("custom-{}-{}", timestamp(), state.data.custom_tunings.len());
+                    let editing_id = if ui.get_custom_editing_existing() && state.choice().custom {
+                        Some(state.choice().id.clone())
+                    } else {
+                        None
+                    };
+                    let id = editing_id.unwrap_or_else(|| {
+                        format!("custom-{}-{}", timestamp(), state.data.custom_tunings.len())
+                    });
                     let notes = notes.split_whitespace().collect::<Vec<_>>();
-                    let tuning = custom_tuning(
+                    let mut tuning = custom_tuning(
                         &id,
                         name.trim(),
                         &notes,
                         ReferencePitch::new(state.data.settings.reference_hz as f32)?,
                     )?;
+                    if kind_from_id(instrument_id.trim()).is_some() {
+                        tuning = tuning.with_instrument(instrument_id.trim())?;
+                    }
                     anyhow::ensure!(
                         tuning
                             .targets
                             .iter()
                             .all(|t| (16.0..=5000.0).contains(&t.frequency_hz)),
-                        "Custom targets must be in the supported 16–5000 Hz range."
+                        "Custom targets must be in the supported 16-5000 Hz range."
                     );
                     state.data.upsert_custom_tuning(tuning)?;
                     state.choices = choices(&state.data);
-                    state.selected = state.choices.len() - 1;
+                    state.selected = state
+                        .choices
+                        .iter()
+                        .position(|c| c.id == id)
+                        .unwrap_or(state.choices.len().saturating_sub(1));
                     state.configure()?;
                     refresh_library(&ui, &state);
                     ui.set_custom_name("".into());
                     ui.set_custom_notes("".into());
+                    ui.set_custom_editor_open(false);
+                    ui.set_custom_editing_existing(false);
                     state.save()?;
                     Ok("Custom tuning saved locally.")
                 });
@@ -642,6 +1117,8 @@ fn run_with_capture_gate(capture_gate: Arc<AtomicBool>) -> anyhow::Result<()> {
                     state.choices = choices(&state.data);
                     state.selected = 1;
                     state.configure()?;
+                    ui.set_custom_editor_open(false);
+                    ui.set_custom_editing_existing(false);
                     refresh_library(&ui, &state);
                     state.save()?;
                     Ok("Custom tuning deleted.")
@@ -672,14 +1149,204 @@ fn run_with_capture_gate(capture_gate: Arc<AtomicBool>) -> anyhow::Result<()> {
     {
         let weak = ui.as_weak();
         let state = state.clone();
-        ui.on_save_settings(move |reference, tolerance, flats, advance| { if let Some(ui) = weak.upgrade() { report(&ui, || {
-        let mut state = state.borrow_mut(); let mut settings = state.data.settings.clone();
-        settings.reference_hz = reference.trim().parse()?; settings.sensitivity_cents = tolerance.trim().parse()?; settings.prefer_flats = flats; settings.auto_advance = advance; settings.validate()?;
-        // Keep the selected tuning inside the practical detector range.
-        if let Some(tuning) = &state.choice().tuning { anyhow::ensure!(tuning.recalibrated(ReferencePitch::new(settings.reference_hz as f32)?)?.targets.iter().all(|t| (16.0..=5000.0).contains(&t.frequency_hz)), "This reference puts your selected strings outside the supported frequency range."); }
-        state.data.settings = settings; state.configure()?;
-        ui.set_reference_label(format!("A4 · {} Hz", state.data.settings.reference_hz).into()); state.save()?; Ok("Settings saved locally.")
-      }); }});
+        ui.on_set_quick_reference(move |hz_text| {
+            if let Some(ui) = weak.upgrade() {
+                report(&ui, || {
+                    let mut state = state.borrow_mut();
+                    let mut settings = state.data.settings.clone();
+                    settings.reference_hz = hz_text.trim().parse()?;
+                    settings.validate()?;
+                    if let Some(tuning) = &state.choice().tuning {
+                        anyhow::ensure!(
+                            tuning
+                                .recalibrated(ReferencePitch::new(settings.reference_hz as f32)?)?
+                                .targets
+                                .iter()
+                                .all(|t| (16.0..=5000.0).contains(&t.frequency_hz)),
+                            "This reference puts your selected strings outside 16-5000 Hz."
+                        );
+                    }
+                    state.data.settings = settings;
+                    state.reconfigure_settings()?;
+                    sync_settings_ui(&ui, &state.data);
+                    render(&ui, &state, &state.last_snapshot);
+                    state.save()?;
+                    Ok("")
+                });
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_step_reference(move |delta| {
+            if let Some(ui) = weak.upgrade() {
+                report(&ui, || {
+                    let mut state = state.borrow_mut();
+                    let mut settings = state.data.settings.clone();
+                    let next = (settings.reference_hz + f64::from(delta)).clamp(380.0, 500.0);
+                    settings.reference_hz = (next * 10.0).round() / 10.0;
+                    settings.validate()?;
+                    if let Some(tuning) = &state.choice().tuning {
+                        anyhow::ensure!(
+                            tuning
+                                .recalibrated(ReferencePitch::new(settings.reference_hz as f32)?)?
+                                .targets
+                                .iter()
+                                .all(|t| (16.0..=5000.0).contains(&t.frequency_hz)),
+                            "Reference outside 16-5000 Hz range."
+                        );
+                    }
+                    state.data.settings = settings;
+                    state.reconfigure_settings()?;
+                    sync_settings_ui(&ui, &state.data);
+                    render(&ui, &state, &state.last_snapshot);
+                    state.save()?;
+                    Ok("")
+                });
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_save_settings(
+            move |reference,
+                  tolerance,
+                  flats,
+                  advance,
+                  strobe,
+                  awake,
+                  haptic,
+                  sound,
+                  reduced_motion,
+                  large_text| {
+                if let Some(ui) = weak.upgrade() {
+                    report(&ui, || {
+                        let mut state = state.borrow_mut();
+                        let mut settings = state.data.settings.clone();
+                        settings.reference_hz = reference.trim().parse()?;
+                        settings.sensitivity_cents = tolerance.trim().parse()?;
+                        settings.prefer_flats = flats;
+                        settings.auto_advance = advance;
+                        settings.strobe_enabled = strobe;
+                        settings.keep_screen_awake = awake;
+                        settings.haptic_feedback = haptic;
+                        settings.sound_feedback = sound;
+                        settings.reduced_motion = reduced_motion;
+                        settings.large_text = large_text;
+                        settings.validate()?;
+                        if let Some(tuning) = &state.choice().tuning {
+                            anyhow::ensure!(
+                                tuning
+                                    .recalibrated(ReferencePitch::new(
+                                        settings.reference_hz as f32
+                                    )?)?
+                                    .targets
+                                    .iter()
+                                    .all(|t| (16.0..=5000.0).contains(&t.frequency_hz)),
+                                "This reference puts your selected strings outside 16-5000 Hz."
+                            );
+                        }
+                        state.data.settings = settings;
+                        state.reconfigure_settings()?;
+                        noctave_platform::set_keep_screen_awake(
+                            ui.get_listening() && state.data.settings.keep_screen_awake,
+                        );
+                        sync_settings_ui(&ui, &state.data);
+                        refresh_library(&ui, &state);
+                        render(&ui, &state, &state.last_snapshot);
+                        state.save()?;
+                        Ok("")
+                    });
+                }
+            },
+        );
+    }
+    {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_clear_history(move || {
+            if let Some(ui) = weak.upgrade() {
+                report(&ui, || {
+                    let mut state = state.borrow_mut();
+                    state.data.history.clear();
+                    state.save()?;
+                    ui.set_history_count(0);
+                    Ok("Local tuning history cleared.")
+                });
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_recover_storage(move || {
+            if let Some(ui) = weak.upgrade() {
+                report(&ui, || {
+                    let mut state = state.borrow_mut();
+                    let store = state
+                        .store
+                        .as_ref()
+                        .ok_or_else(|| anyhow::anyhow!("Local storage path unavailable."))?;
+                    store.backup_and_reset(timestamp())?;
+                    state.data = AppData::default();
+                    state.save()?;
+                    state.choices = choices(&state.data);
+                    state.selected = 1;
+                    state.configure()?;
+                    ui.set_storage_corrupt(false);
+                    sync_settings_ui(&ui, &state.data);
+                    refresh_library(&ui, &state);
+                    render(&ui, &state, &Snapshot::default());
+                    Ok("Previous file backed up and fresh local storage initialized.")
+                });
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        let commands = worker.commands.clone();
+        let capture_gate = capture_gate.clone();
+        let pending_permission = pending_permission.clone();
+        ui.on_complete_onboarding(move |instrument_id, enable_mic| {
+            if let Some(ui) = weak.upgrade() {
+                report(&ui, || {
+                    let mut state = state.borrow_mut();
+                    if let Some(index) = state
+                        .choices
+                        .iter()
+                        .position(|c| c.kind.id() == instrument_id.as_str())
+                    {
+                        state.selected = index;
+                        let id = state.choice().id.clone();
+                        let _ = state.data.mark_recent(&id);
+                    }
+                    state.data.settings.onboarding_completed = true;
+                    state.configure()?;
+                    refresh_library(&ui, &state);
+                    render(&ui, &state, &Snapshot::default());
+                    let _ = state.save();
+                    if enable_mic {
+                        let allowed = noctave_platform::microphone_allowed().unwrap_or(false);
+                        ui.set_mic_allowed(allowed);
+                        if allowed {
+                            capture_gate.store(true, Ordering::Release);
+                            let _ = commands.send(Command::Listen(true));
+                            noctave_platform::set_keep_screen_awake(
+                                state.data.settings.keep_screen_awake,
+                            );
+                        } else {
+                            let _ = noctave_platform::request_microphone();
+                            *pending_permission.borrow_mut() = Some(Instant::now());
+                            return Ok("Allow microphone access to start tuning automatically.");
+                        }
+                    }
+                    Ok("")
+                });
+            }
+        });
     }
     {
         let weak = ui.as_weak();
@@ -693,14 +1360,14 @@ fn run_with_capture_gate(capture_gate: Arc<AtomicBool>) -> anyhow::Result<()> {
                     state.open = Some(pitch);
                     ui.set_capture_summary(
                         format!(
-                            "Open string · {:.2} Hz ± {:.1} ¢",
+                            "Open captured · {:.2} Hz ± {:.1} ¢",
                             pitch.frequency_hz, pitch.uncertainty_cents
                         )
                         .into(),
                     );
                     state.select_target(None)?;
                     ui.set_locked_target(-1);
-                    Ok("Now play the same string at the 12th fret.")
+                    Ok("Open string captured. Now play fret 12 and tap Capture fret 12.")
                 });
             }
         });
@@ -719,6 +1386,19 @@ fn run_with_capture_gate(capture_gate: Arc<AtomicBool>) -> anyhow::Result<()> {
                     let fretted = latest_measurement(&shared, state.revision)?;
                     let result =
                         compare_intonation(open, fretted, state.data.settings.sensitivity_cents)?;
+                    ui.set_intonation_action(
+                        match result.action {
+                            IntonationAction::InTune => "✓ Intonation within tolerance",
+                            IntonationAction::LengthenString => {
+                                "Saddle → Move away from nut (lengthen)"
+                            }
+                            IntonationAction::ShortenString => {
+                                "← Saddle: Move toward nut (shorten)"
+                            }
+                            IntonationAction::MeasureAgain => "Uncertain reading · measure again",
+                        }
+                        .into(),
+                    );
                     ui.set_intonation_result(
                         format!(
                             "{:+.1} ¢ ± {:.1} ¢\n{}",
@@ -730,7 +1410,7 @@ fn run_with_capture_gate(capture_gate: Arc<AtomicBool>) -> anyhow::Result<()> {
                     );
                     ui.set_capture_summary(
                         format!(
-                            "Open {:.2} Hz · fret 12 {:.2} Hz",
+                            "Open {:.2} Hz · Fret 12 {:.2} Hz",
                             open.frequency_hz, fretted.frequency_hz
                         )
                         .into(),
@@ -750,7 +1430,7 @@ fn run_with_capture_gate(capture_gate: Arc<AtomicBool>) -> anyhow::Result<()> {
                         state.save()?;
                         profiles::refresh(&ui, &state);
                     }
-                    Ok("Intonation result is ready in Tools.")
+                    Ok("")
                 });
             }
         });
@@ -769,9 +1449,9 @@ fn run_with_capture_gate(capture_gate: Arc<AtomicBool>) -> anyhow::Result<()> {
                     state.revision += 1;
                     state.commands.send(Command::Reset(state.revision))?;
                     ui.set_capture_summary(
-                        "Baseline saved. Play your instrument, then rescan all strings.".into(),
+                        "Baseline saved. Play normally, then rescan all strings.".into(),
                     );
-                    Ok("Baseline saved for this session.")
+                    Ok("Baseline saved.")
                 });
             }
         });
@@ -819,25 +1499,29 @@ fn run_with_capture_gate(capture_gate: Arc<AtomicBool>) -> anyhow::Result<()> {
                         state.save()?;
                         profiles::refresh(&ui, &state);
                     }
-                    Ok("Stability result is ready in Tools.")
+                    Ok("")
                 });
             }
         });
     }
     {
         let weak = ui.as_weak();
-        ui.on_calculate_tension(move |scale, hz, weight| {
+        ui.on_calculate_tension(move |scale, hz, weight, imperial| {
             if let Some(ui) = weak.upgrade() {
                 report(&ui, || {
-                    let result = calculate_tension(
-                        scale_inches_to_metres(scale.trim().parse()?)?,
-                        hz.trim().parse()?,
-                        weight.trim().parse()?,
-                    )?;
+                    let scale_m = scale_inches_to_metres(scale.trim().parse()?)?;
+                    let freq: f64 = hz.trim().parse()?;
+                    let raw_weight: f64 = weight.trim().parse()?;
+                    let density = if imperial {
+                        unit_weight_lb_per_in_to_kg_per_m(raw_weight)?
+                    } else {
+                        raw_weight
+                    };
+                    let result = calculate_tension(scale_m, freq, density)?;
                     ui.set_tension_result(
                         format!(
-                            "{:.2} N · {:.2} lb\nEstimate based on the unit weight you provided.",
-                            result.newtons, result.pounds_force
+                            "{:.2} lb  ({:.2} N)\nEstimated from provided linear mass density.",
+                            result.pounds_force, result.newtons
                         )
                         .into(),
                     );
@@ -853,33 +1537,58 @@ fn run_with_capture_gate(capture_gate: Arc<AtomicBool>) -> anyhow::Result<()> {
         let weak = ui.as_weak();
         let state = state.clone();
         let shared = shared.clone();
+        let commands = worker.commands.clone();
+        let capture_gate = capture_gate.clone();
+        let pending_permission = pending_permission.clone();
         let mut generation = u64::MAX;
         let mut strobe = StrobeTracker::default();
         let mut previous = Instant::now();
+        let mut inset_attempts: u8 = 0;
+        let mut inset_resolved = false;
         let mut inset_checked = Instant::now() - Duration::from_secs(1);
-        let mut inset_error_reported = false;
-        timer.start(TimerMode::Repeated, Duration::from_millis(40), move || {
+        let mut last_in_tune_key: Option<Option<usize>> = None;
+
+        timer.start(TimerMode::Repeated, Duration::from_millis(16), move || {
             let Some(ui) = weak.upgrade() else {
                 return;
             };
             if let Some(error) = noctave_platform::take_async_error() {
                 ui.set_message(error.into());
             }
-            if inset_checked.elapsed() >= Duration::from_millis(500) {
-                inset_checked = Instant::now();
-                match noctave_platform::navigation_bar_inset_logical() {
-                    Ok(Some(bottom)) => {
-                        ui.set_platform_bottom_inset(bottom);
-                        inset_error_reported = false;
-                    }
-                    Ok(None) => {}
-                    Err(error) if !inset_error_reported => {
-                        tracing::warn!(%error, "Could not read Android navigation inset");
-                        inset_error_reported = true;
-                    }
-                    Err(_) => {}
+
+            // Auto-start listening immediately after Android microphone permission dialog is granted.
+            let check_perm = pending_permission.borrow().is_some();
+            if check_perm {
+                let expired = pending_permission
+                    .borrow()
+                    .is_some_and(|t| t.elapsed() > Duration::from_secs(20));
+                if noctave_platform::microphone_allowed().unwrap_or(false) {
+                    *pending_permission.borrow_mut() = None;
+                    ui.set_mic_allowed(true);
+                    ui.set_mic_permanently_denied(false);
+                    ui.set_message("".into());
+                    capture_gate.store(true, Ordering::Release);
+                    let _ = commands.send(Command::Listen(true));
+                    let awake = state.borrow().data.settings.keep_screen_awake;
+                    noctave_platform::set_keep_screen_awake(awake);
+                } else if expired {
+                    *pending_permission.borrow_mut() = None;
                 }
             }
+
+            // Read Android system navigation inset only until resolved (capped attempts, no endless JNI spam).
+            if !inset_resolved
+                && inset_attempts < 6
+                && inset_checked.elapsed() >= Duration::from_millis(400)
+            {
+                inset_checked = Instant::now();
+                inset_attempts += 1;
+                if let Ok(Some(bottom)) = noctave_platform::navigation_bar_inset_logical() {
+                    ui.set_platform_bottom_inset(bottom);
+                    inset_resolved = true;
+                }
+            }
+
             let Ok(snapshot) = shared.try_lock().map(|s| s.clone()) else {
                 return;
             };
@@ -889,29 +1598,55 @@ fn run_with_capture_gate(capture_gate: Arc<AtomicBool>) -> anyhow::Result<()> {
             }
             if snapshot.generation != generation {
                 generation = snapshot.generation;
+                state.last_snapshot = snapshot.clone();
                 render(&ui, &state, &snapshot);
                 if let Some(error) = &snapshot.error {
                     ui.set_message(error.clone().into());
                 }
+
+                // Trigger subtle haptic / chime once per in-tune lock edge.
+                let current_in_tune = snapshot
+                    .reading
+                    .filter(|r| r.status == TunerStatus::InTune)
+                    .map(|r| r.target_index);
+                if current_in_tune.is_some() && current_in_tune != last_in_tune_key {
+                    if state.data.settings.haptic_feedback {
+                        noctave_platform::trigger_in_tune_haptic();
+                    }
+                    if state.data.settings.sound_feedback
+                        && let Ok(dur) = noctave_audio::play_in_tune_chime_async()
+                    {
+                        let _ = commands.send(Command::MuteUntil(
+                            Instant::now() + dur + Duration::from_millis(120),
+                        ));
+                    }
+                }
+                last_in_tune_key = current_in_tune;
+
                 if snapshot.reading.is_some_and(|r| r.is_complete) && !state.recorded_complete {
                     let choice = state.choice().clone();
                     let total = snapshot.states.len() as u16;
                     let reference_hz = state.data.settings.reference_hz;
-                    state.data.history.push(TuningHistoryEntry {
-                        timestamp_unix_ms: timestamp(),
-                        instrument_id: choice.kind.id().into(),
-                        tuning_id: choice.id,
-                        reference_hz,
-                        tuned_targets: total,
-                        total_targets: total,
-                        notes: String::new(),
-                    });
-                    state.recorded_complete = true;
-                    if let Err(error) = state.save() {
-                        ui.set_message(error.to_string().into());
+                    if state
+                        .data
+                        .record_history(TuningHistoryEntry {
+                            timestamp_unix_ms: timestamp(),
+                            instrument_id: choice.kind.id().into(),
+                            tuning_id: choice.id,
+                            reference_hz,
+                            tuned_targets: total,
+                            total_targets: total,
+                            notes: String::new(),
+                        })
+                        .is_ok()
+                    {
+                        state.recorded_complete = true;
+                        ui.set_history_count(state.data.history.len() as i32);
+                        state.save_async_history();
                     }
                 }
             }
+
             let elapsed = previous.elapsed().as_secs_f64();
             previous = Instant::now();
             if ui.get_strobe()
@@ -933,6 +1668,7 @@ fn run_with_capture_gate(capture_gate: Arc<AtomicBool>) -> anyhow::Result<()> {
 
     ui.run()?;
     timer.stop();
+    noctave_platform::set_keep_screen_awake(false);
     capture_gate.store(false, Ordering::Release);
     drop(worker);
     Ok(())
@@ -948,10 +1684,8 @@ pub fn android_main(app: slint::android::AndroidApp) {
     if let Err(error) = slint::android::init_with_event_listener(app, move |event| match event {
         PollEvent::Main(MainEvent::Pause | MainEvent::Stop | MainEvent::Destroy) => {
             lifecycle.store(false, Ordering::Release);
+            noctave_platform::set_keep_screen_awake(false);
         }
-        // Resume keeps this gate closed until the user presses Start again.
-        // Latching the stop also protects against a rapid Pause/Resume pair
-        // between two audio-worker iterations.
         _ => {}
     })
     .map_err(anyhow::Error::from)
@@ -965,16 +1699,8 @@ pub fn android_main(app: slint::android::AndroidApp) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn calibrated_session_renders_pitch_and_string_progress() {
-        i_slint_backend_testing::init_no_event_loop();
-        let ui = MainWindow::new().unwrap();
-        let mut data = AppData::default();
-        data.settings.reference_hz = 432.0;
-        // This fixture checks calibrated pitch rendering; guided progression
-        // has separate tests and would move on after the third in-tune frame.
-        data.settings.auto_advance = false;
-        let (commands, _) = std::sync::mpsc::channel();
+    fn test_state(data: AppData) -> (AppState, std::sync::mpsc::Receiver<Command>) {
+        let (commands, receiver) = std::sync::mpsc::channel();
         let state = AppState {
             choices: choices(&data),
             data,
@@ -988,7 +1714,22 @@ mod tests {
             baseline_id: None,
             recorded_complete: false,
             active_profile: None,
+            last_snapshot: Snapshot::default(),
+            render_cache: RefCell::new(RenderCache::default()),
+            user_paused: false,
+            permission_attempts: 0,
         };
+        (state, receiver)
+    }
+
+    #[test]
+    fn calibrated_session_renders_pitch_and_string_progress() {
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = MainWindow::new().unwrap();
+        let mut data = AppData::default();
+        data.settings.reference_hz = 432.0;
+        data.settings.auto_advance = false;
+        let (state, _rx) = test_state(data);
         let config = state.config().unwrap();
         let tuning = config.tuning.unwrap();
         let hz = tuning.targets[0].frequency_hz;
@@ -1021,22 +1762,7 @@ mod tests {
     fn guitar_third_string_lock_is_visible_without_a_live_pitch() {
         i_slint_backend_testing::init_no_event_loop();
         let ui = MainWindow::new().unwrap();
-        let data = AppData::default();
-        let (commands, receiver) = std::sync::mpsc::channel();
-        let mut state = AppState {
-            choices: choices(&data),
-            data,
-            store: None,
-            selected: 1,
-            locked_target: None,
-            revision: 1,
-            commands,
-            open: None,
-            baseline: None,
-            baseline_id: None,
-            recorded_complete: false,
-            active_profile: None,
-        };
+        let (mut state, receiver) = test_state(AppData::default());
         state.select_target(Some(3)).unwrap();
         assert!(matches!(
             receiver.recv().unwrap(),
@@ -1053,7 +1779,7 @@ mod tests {
         assert!(ui.get_guitar_mode());
         assert!(!ui.get_has_pitch());
         assert!(!ui.get_in_tune());
-        assert_eq!(ui.get_frequency(), "— Hz");
+        assert_eq!(ui.get_frequency(), "");
         assert!(state.select_target(Some(6)).is_err());
         assert_eq!(state.locked_target, Some(3));
         assert_eq!(state.revision, 2);
@@ -1063,6 +1789,14 @@ mod tests {
         state.select_target(Some(3)).unwrap();
         state.configure().unwrap();
         assert_eq!(state.locked_target, None);
+    }
+
+    #[test]
+    fn reconfigure_settings_preserves_active_profile() {
+        let (mut state, _rx) = test_state(AppData::default());
+        state.active_profile = Some("profile-1".into());
+        state.reconfigure_settings().unwrap();
+        assert_eq!(state.active_profile.as_deref(), Some("profile-1"));
     }
 
     #[test]

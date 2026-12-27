@@ -74,7 +74,10 @@ impl Agreement {
     }
 
     fn matches(&self, log_hz: f32) -> bool {
-        ((log_hz - self.log_hz) * 1200.0).abs() <= 8.0
+        // Real loud guitar plucks sharpen by 15-35 cents on attack and settle
+        // quickly; 25 cents distinguishes neighboring semitones (100c) while
+        // locking onto strong plucks without stalling.
+        ((log_hz - self.log_hz) * 1200.0).abs() <= 25.0
     }
 
     fn add(&mut self, log_hz: f32, elapsed: Duration) {
@@ -86,7 +89,16 @@ impl Agreement {
     }
 
     fn settled(&self) -> bool {
-        self.count >= 2 && self.elapsed >= Duration::from_millis(65)
+        self.count >= 2 && self.elapsed >= Duration::from_millis(28)
+    }
+
+    fn settled_onset(&self, anchor: f32) -> bool {
+        let change = ((self.log_hz - anchor) * 1200.0).abs();
+        // Retain a ringing string through another pick and ordinary peg
+        // adjustment. A genuinely different string requires three agreeing
+        // frames (~48 ms at 60 Hz hop) so brief attack harmonics never hijack.
+        let (count, duration_ms) = if change <= 60.0 { (2, 28) } else { (3, 45) };
+        self.count >= count && self.elapsed >= Duration::from_millis(duration_ms)
     }
 }
 
@@ -108,6 +120,7 @@ pub struct SignalQualityGate {
     challenger: Option<Agreement>,
     new_epoch: bool,
     onset_floor: Option<f32>,
+    onset_anchor: Option<f32>,
 }
 
 impl SignalQualityGate {
@@ -132,6 +145,7 @@ impl SignalQualityGate {
             challenger: None,
             new_epoch: true,
             onset_floor: None,
+            onset_anchor: None,
         }
     }
 
@@ -180,16 +194,30 @@ impl SignalQualityGate {
         // Beating between a fading string and room hum can create a large
         // frame-to-frame rise. Once faded, an onset must also rise above the
         // sustained background envelope, rather than its last trough alone.
-        let above_ended_background = !self.ended || level > self.ended_level * 3.0;
+        let above_ended_background = !self.ended || level > self.ended_level * 2.2;
         let onset = (rise || attack)
             && above_ended_background
             && self.since_onset >= Duration::from_millis(120);
         if self.pluck_peak == 0.0 || onset {
             let previous_level = self.previous_tail;
             let observed_onset = self.pluck_peak > 0.0 && onset;
+            let tracking_anchor = observed_onset
+                .then_some(self.accepted_log)
+                .flatten()
+                .filter(|_| !self.ended);
+            let decay_anchor = self.decay_anchor;
             self.begin_epoch(envelope.head_rms.max(level));
             if observed_onset {
                 self.onset_floor = Some(previous_level * 1.5);
+            }
+            if let Some(anchor) = tracking_anchor {
+                // An amplitude attack is evidence of a pick, not evidence
+                // that its string or pitch changed. Keep the former pitch as
+                // an acquisition anchor until the new audio agrees.
+                self.accepted_log = Some(anchor);
+                self.decay_anchor = decay_anchor;
+                self.onset_anchor = Some(anchor);
+                self.new_epoch = false;
             }
         }
         if self.onset_floor.is_some_and(|floor| level < floor) {
@@ -198,60 +226,75 @@ impl SignalQualityGate {
             self.onset_floor = None;
         }
         if self.ended {
-            let alpha = 1.0 - (-elapsed.as_secs_f32() / 0.4).exp();
-            self.ended_level += alpha * (level - self.ended_level);
+            if level < self.ended_level {
+                // Follow silence immediately so a softer follow-up pluck wakes the gate.
+                self.ended_level = level;
+            } else {
+                let alpha = 1.0 - (-elapsed.as_secs_f32() / 0.4).exp();
+                self.ended_level += alpha * (level - self.ended_level);
+            }
         }
         self.previous_tail = level;
         self.pluck_peak = self.pluck_peak.max(envelope.head_rms.max(level));
 
-        if envelope.clipping_ratio > 0.15 {
+        if envelope.clipping_ratio > 0.18 {
             return self.reject(SignalDecision::TooNoisy, elapsed);
         }
-        if attack {
-            return self.reject(SignalDecision::Unstable, elapsed);
-        }
-
         let candidate = candidate.filter(|&(hz, confidence)| {
             hz.is_finite()
                 && hz > 0.0
                 && confidence.is_finite()
                 && (0.0..=1.0).contains(&confidence)
         });
+        if attack {
+            if let Some(anchor) = self.onset_anchor
+                && let Some((hz, confidence)) = candidate
+                && confidence >= self.confidence_threshold.max(0.93)
+                && ((hz.log2() - anchor) * 1200.0).abs() <= 60.0
+                && level >= 0.00025_f32.max(self.noise_floor * 2.5)
+                && level >= self.pluck_peak * 0.06
+            {
+                // Clean periodic attack matching the ringing string seeds
+                // continuation; next steady frame goes live immediately.
+                self.qualify_onset(hz.log2(), anchor, elapsed);
+            }
+            return self.reject(SignalDecision::Unstable, elapsed);
+        }
         // Periodicity residual estimates the uncorrelated energy of a candidate.
-        // Clean quiet notes may lower an old room-noise estimate immediately;
-        // absence of a candidate updates room noise slowly, avoiding an attack
-        // being permanently mistaken for the ambient noise floor.
+        // Clean periodic notes lower an old room-noise estimate immediately;
+        // absence of a candidate updates room noise slowly, and never during
+        // the initial pick-attack transient so a loud pick scrape cannot poison
+        // the room noise floor and lock out the sustain that follows.
         if let Some((_, confidence)) = candidate {
             let residual = level * ((1.0 - confidence).max(0.0) * 0.5).sqrt();
-            if confidence >= 0.985 {
+            if confidence >= 0.85 {
                 self.noise_floor = self.noise_floor.min(residual.max(0.00002));
             } else {
-                self.update_noise(residual, elapsed, 0.7);
+                self.update_noise(residual, elapsed, 0.5);
             }
-        } else {
+        } else if self.since_onset >= Duration::from_millis(140) || level < self.noise_floor {
             self.update_noise(level.min(0.03), elapsed, 0.7);
         }
 
         let tracking = self.accepted_log.is_some();
-        let absolute_floor: f32 = if tracking { 0.00025 } else { 0.0004 };
-        let noise_margin = if tracking { 3.0 } else { 4.0 };
-        let relative_floor = if tracking { 0.09 } else { 0.13 };
+        let absolute_floor: f32 = if tracking { 0.00020 } else { 0.00030 };
+        let noise_margin = if tracking { 1.8 } else { 2.2 };
+        let relative_floor = if tracking { 0.08 } else { 0.10 };
         let above_noise = level >= absolute_floor.max(self.noise_floor * noise_margin);
         let decayed = level < self.pluck_peak * relative_floor;
-        // A quiet nylon sustain remains useful even far below its initial
-        // attack if periodicity and the earlier real pitch still agree. A
-        // decayed pluck cannot instead acquire a different periodic room tone.
+        // A quiet sustain remains useful well below its loud initial pick
+        // transient if periodicity and the earlier real pitch still agree.
         let clean_continuation = tracking
             && candidate.is_some_and(|(hz, confidence)| {
-                confidence >= 0.985
+                confidence >= 0.92
                     && self
                         .decay_anchor
-                        .is_some_and(|anchor| ((hz.log2() - anchor) * 1200.0).abs() <= 6.0)
+                        .is_some_and(|anchor| ((hz.log2() - anchor) * 1200.0).abs() <= 8.0)
             });
         if !above_noise || (decayed && !clean_continuation) || self.ended {
             // Once a pluck has faded, stable room hum must not acquire as a
             // new note. A new amplitude onset or a real silence starts an epoch.
-            if tracking || level < self.pluck_peak * 0.09 {
+            if tracking || level < self.pluck_peak * 0.08 {
                 if !self.ended {
                     self.ended_level = level;
                 }
@@ -263,18 +306,33 @@ impl SignalQualityGate {
             return self.reject(SignalDecision::TooNoisy, elapsed);
         };
         let relative_level = level / self.pluck_peak.max(f32::MIN_POSITIVE);
-        let required_confidence =
+        // Require slightly cleaner periodicity (0.88) during initial lock from
+        // silence so brief guitar body-thump subharmonics (e.g. E3 +200c on
+        // high-E attack) cannot seed a false lock, while keeping active sustain
+        // responsive at `confidence_threshold`.
+        let required_confidence = if relative_level < 0.25 {
+            self.confidence_threshold.max(0.94)
+        } else if !tracking {
+            self.confidence_threshold.max(0.88)
+        } else {
             self.confidence_threshold
-                .max(if relative_level < 0.25 { 0.965 } else { 0.90 });
+        };
         if confidence < required_confidence {
             return self.reject(SignalDecision::TooNoisy, elapsed);
         }
 
         let log_hz = hz.log2();
+        if let Some(anchor) = self.onset_anchor {
+            if self.qualify_onset(log_hz, anchor, elapsed) {
+                let changed_note = ((log_hz - anchor) * 1200.0).abs() > 60.0;
+                return self.accept(log_hz, changed_note, relative_level);
+            }
+            return self.reject(SignalDecision::Unstable, elapsed);
+        }
         if let Some(previous) = self.accepted_log {
-            // Allow ordinary tuning motion, while a single abrupt outlier must
-            // be confirmed. The allowance scales with actual audio hop time.
-            let allowance = 8.0 + 150.0 * elapsed.as_secs_f32();
+            // Allow rapid peg turning and loud-pluck pitch drop, while sudden
+            // harmonic blips or octave glitches during sustain must confirm.
+            let allowance = 14.0 + 240.0 * elapsed.as_secs_f32();
             if ((log_hz - previous) * 1200.0).abs() <= allowance {
                 self.challenger = None;
                 return self.accept(log_hz, false, relative_level);
@@ -317,6 +375,7 @@ impl SignalQualityGate {
         self.since_onset = Duration::ZERO;
         self.new_epoch = true;
         self.onset_floor = None;
+        self.onset_anchor = None;
     }
 
     fn update_noise(&mut self, noise: f32, elapsed: Duration, time_constant: f32) {
@@ -332,6 +391,28 @@ impl SignalQualityGate {
         self.challenger.is_some_and(|agreement| agreement.settled())
     }
 
+    fn qualify_onset(&mut self, log_hz: f32, anchor: f32, elapsed: Duration) -> bool {
+        match &mut self.acquisition {
+            Some(agreement) if agreement.matches(log_hz) => {
+                agreement.add(log_hz, elapsed);
+                self.challenger = None;
+                agreement.settled_onset(anchor)
+            }
+            None => {
+                self.acquisition = Some(Agreement::first(log_hz, elapsed));
+                false
+            }
+            Some(_) => {
+                match &mut self.challenger {
+                    Some(agreement) if agreement.matches(log_hz) => agreement.add(log_hz, elapsed),
+                    _ => self.challenger = Some(Agreement::first(log_hz, elapsed)),
+                }
+                self.challenger
+                    .is_some_and(|agreement| agreement.settled_onset(anchor))
+            }
+        }
+    }
+
     fn accept(&mut self, log_hz: f32, reset: bool, relative_level: f32) -> SignalDecision {
         self.accepted_log = Some(log_hz);
         if relative_level >= 0.25 {
@@ -339,6 +420,7 @@ impl SignalQualityGate {
         }
         self.acquisition = None;
         self.challenger = None;
+        self.onset_anchor = None;
         self.rejected_for = Duration::ZERO;
         let reset_history = reset || self.new_epoch;
         self.new_epoch = false;
@@ -359,6 +441,7 @@ impl SignalQualityGate {
             self.challenger = None;
             self.new_epoch = true;
             self.onset_floor = None;
+            self.onset_anchor = None;
         }
         decision
     }
@@ -514,14 +597,186 @@ mod tests {
     }
 
     #[test]
-    fn acquisition_uses_audio_duration_and_always_needs_multiple_readings() {
+    fn repeated_same_string_plucks_keep_history_while_the_peg_moves() {
         let mut gate = SignalQualityGate::new(0.85);
-        for _ in 0..3 {
+        let low_e = 82.40689;
+        candidate(&mut gate, low_e, 0.08, 40);
+        candidate(&mut gate, low_e, 0.08, 40);
+        let mut previous_hz = low_e;
+        for step in 1..=12 {
+            for amplitude in [0.04, 0.02] {
+                assert_eq!(
+                    candidate(&mut gate, previous_hz, amplitude, 40),
+                    SignalDecision::Accepted {
+                        reset_history: false,
+                        new_pluck: false,
+                    }
+                );
+            }
+            let attack_hz = low_e * (step as f32 * 3.0 / 1200.0).exp2();
+            let settled_hz = low_e * ((step as f32 * 3.0 + 2.0) / 1200.0).exp2();
             assert_eq!(
-                candidate(&mut gate, 100.0, 0.2, 16),
+                candidate(&mut gate, attack_hz, 0.08, 40),
                 SignalDecision::Unstable
             );
+            assert_eq!(
+                candidate(&mut gate, settled_hz, 0.08, 40),
+                SignalDecision::Accepted {
+                    reset_history: false,
+                    new_pluck: true,
+                }
+            );
+            assert_eq!(gate.accepted_log, Some(settled_hz.log2()));
+            previous_hz = settled_hz;
         }
+    }
+
+    #[test]
+    fn a_clean_matching_attack_is_evidence_but_only_the_next_steady_frame_is_live() {
+        let mut gate = SignalQualityGate::new(0.85);
+        let low_e = 82.40689;
+        candidate(&mut gate, low_e, 0.08, 40);
+        candidate(&mut gate, low_e, 0.08, 40);
+        candidate(&mut gate, low_e, 0.04, 40);
+        candidate(&mut gate, low_e, 0.02, 40);
+        let mut attack = envelope(0.08);
+        attack.head_rms = envelope(0.02).rms;
+        let attack_hz = low_e * (3.0_f32 / 1200.0).exp2();
+        let steady_hz = low_e * (5.0_f32 / 1200.0).exp2();
+        assert_eq!(
+            gate.observe(attack, Some((attack_hz, 0.999)), Duration::from_millis(40)),
+            SignalDecision::Unstable
+        );
+        assert_eq!(gate.accepted_log, Some(low_e.log2()));
+        assert_eq!(
+            candidate(&mut gate, steady_hz, 0.08, 40),
+            SignalDecision::Accepted {
+                reset_history: false,
+                new_pluck: true,
+            }
+        );
+        assert_eq!(gate.accepted_log, Some(steady_hz.log2()));
+    }
+
+    #[test]
+    fn noisy_octave_or_invalid_attack_cannot_seed_same_string_acquisition() {
+        for attack_candidate in [
+            Some((82.40689, 0.92)),
+            Some((164.81378, 0.999)),
+            Some((110.0, 0.999)),
+            Some((f32::NAN, 0.999)),
+            Some((82.40689, f32::NAN)),
+            None,
+        ] {
+            let mut gate = SignalQualityGate::new(0.85);
+            candidate(&mut gate, 82.40689, 0.08, 40);
+            candidate(&mut gate, 82.40689, 0.08, 40);
+            candidate(&mut gate, 82.40689, 0.04, 40);
+            candidate(&mut gate, 82.40689, 0.02, 40);
+            let mut attack = envelope(0.08);
+            attack.head_rms = envelope(0.02).rms;
+            assert_eq!(
+                gate.observe(attack, attack_candidate, Duration::from_millis(40)),
+                SignalDecision::Unstable
+            );
+            assert!(gate.acquisition.is_none());
+            assert_eq!(
+                candidate(&mut gate, 82.40689, 0.08, 40),
+                SignalDecision::Unstable
+            );
+            assert_eq!(
+                candidate(&mut gate, 82.40689, 0.08, 40),
+                SignalDecision::Accepted {
+                    reset_history: false,
+                    new_pluck: true,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn repluck_attack_does_not_replace_the_string_with_brief_octave_or_a_candidates() {
+        for transient_hz in [164.81378, 329.62756, 110.0] {
+            let mut gate = SignalQualityGate::new(0.85);
+            let low_e = 82.40689;
+            candidate(&mut gate, low_e, 0.08, 40);
+            candidate(&mut gate, low_e, 0.08, 40);
+            candidate(&mut gate, low_e, 0.04, 40);
+            candidate(&mut gate, low_e, 0.02, 40);
+            for _ in 0..2 {
+                assert_eq!(
+                    candidate(&mut gate, transient_hz, 0.08, 40),
+                    SignalDecision::Unstable
+                );
+                assert_eq!(gate.accepted_log, Some(low_e.log2()));
+            }
+            assert_eq!(
+                candidate(&mut gate, low_e, 0.08, 40),
+                SignalDecision::Unstable
+            );
+            assert_eq!(
+                candidate(&mut gate, low_e, 0.08, 40),
+                SignalDecision::Accepted {
+                    reset_history: false,
+                    new_pluck: true,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn a_genuine_new_string_is_accepted_after_sustained_onset_agreement() {
+        for next_hz in [110.0, 329.62756] {
+            let mut gate = SignalQualityGate::new(0.85);
+            candidate(&mut gate, 82.40689, 0.08, 40);
+            candidate(&mut gate, 82.40689, 0.08, 40);
+            candidate(&mut gate, 82.40689, 0.04, 40);
+            candidate(&mut gate, 82.40689, 0.02, 40);
+            for _ in 0..2 {
+                assert_eq!(
+                    candidate(&mut gate, next_hz, 0.08, 40),
+                    SignalDecision::Unstable
+                );
+            }
+            assert_eq!(
+                candidate(&mut gate, next_hz, 0.08, 40),
+                SignalDecision::Accepted {
+                    reset_history: true,
+                    new_pluck: true,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn returning_from_a_noise_burst_preserves_history_without_inventing_a_pluck() {
+        let mut gate = SignalQualityGate::new(0.85);
+        candidate(&mut gate, 100.0, 0.08, 40);
+        candidate(&mut gate, 100.0, 0.08, 40);
+        candidate(&mut gate, 100.0, 0.04, 40);
+        candidate(&mut gate, 100.0, 0.02, 40);
+        let mut burst = envelope(0.08);
+        burst.clipping_ratio = 0.2;
+        assert_eq!(
+            gate.observe(burst, Some((100.0, 0.999)), Duration::from_millis(40)),
+            SignalDecision::TooNoisy
+        );
+        assert_eq!(
+            candidate(&mut gate, 100.0, 0.02, 40),
+            SignalDecision::Unstable
+        );
+        assert_eq!(
+            candidate(&mut gate, 100.0, 0.02, 40),
+            SignalDecision::Accepted {
+                reset_history: false,
+                new_pluck: false,
+            }
+        );
+    }
+
+    #[test]
+    fn acquisition_uses_audio_duration_and_always_needs_multiple_readings() {
+        let mut gate = SignalQualityGate::new(0.85);
         assert_eq!(
             candidate(&mut gate, 100.0, 0.2, 16),
             SignalDecision::Unstable
@@ -531,10 +786,17 @@ mod tests {
             SignalDecision::Accepted { .. }
         ));
         gate.reset();
-        assert_eq!(
-            candidate(&mut gate, 100.0, 0.2, 200),
-            SignalDecision::Unstable
-        );
+        // Sub-10ms micro-hops still require >= 28ms of audio evidence.
+        for _ in 0..2 {
+            assert_eq!(
+                candidate(&mut gate, 100.0, 0.2, 10),
+                SignalDecision::Unstable
+            );
+        }
+        assert!(matches!(
+            candidate(&mut gate, 100.0, 0.2, 10),
+            SignalDecision::Accepted { .. }
+        ));
         gate.reset();
         assert_eq!(
             candidate(&mut gate, 100.0, 0.2, 500),
